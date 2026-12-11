@@ -397,6 +397,8 @@ enum ClaimError {
     LoginNotSaved,
     RateLimited,
     CoolingDown,
+    /// This app spent a reset on the account moments ago; nothing was sent.
+    JustReset,
     Unconfirmed,
     RequestFailed,
 }
@@ -414,6 +416,9 @@ impl ClaimError {
             }
             Self::RateLimited => "Claude is rate limiting resets. Try again soon.",
             Self::CoolingDown => "Claude resets are cooling down. Try again later.",
+            Self::JustReset => {
+                "A reset was just used on this account, so this one was kept. Try again in a few minutes if you still need it."
+            }
             Self::Unconfirmed => {
                 "Claude could not confirm the reset. If you are still limited in a moment, try again."
             }
@@ -438,6 +443,26 @@ type ClaimSlots = OnceLock<Mutex<HashMap<String, ClaimSlot>>>;
 static CLAUDE_CLAIMS: ClaimSlots = OnceLock::new();
 /// Codex redemptions are keyed by the credit being spent.
 static CODEX_CLAIMS: ClaimSlots = OnceLock::new();
+
+/// How long after a reset lands before the same account may spend another.
+/// A fresh claim gets a fresh request id, so nothing server-side ties it to
+/// the one before; without this gap a second confirm made on numbers that
+/// hadn't caught up yet would spend a second banked reset.
+const CLAUDE_RESPEND_GAP_SECS: i64 = 5 * 60;
+
+/// When each account last had a reset applied by this app.
+static CLAUDE_LAST_RESET: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+
+fn claude_last_reset() -> MutexGuard<'static, Option<HashMap<String, i64>>> {
+    CLAUDE_LAST_RESET
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Whether a reset applied at `last` still blocks another one at `now`.
+fn respend_blocked(last: Option<i64>, now: i64) -> bool {
+    last.is_some_and(|at| now - at < CLAUDE_RESPEND_GAP_SECS)
+}
 
 fn claim_slot(slots: &'static ClaimSlots, key: &str) -> ClaimSlot {
     slots
@@ -559,14 +584,33 @@ pub fn consume_claude_reset(account_id: &str, grant_id: &str) -> Result<&'static
     }
     let slot = claim_slot(&CLAUDE_CLAIMS, account_id);
     let mut pending = slot.lock().unwrap_or_else(|error| error.into_inner());
+    // Checked under the slot lock, so a claim queued behind one that just
+    // landed sees it and sends nothing.
+    let last = claude_last_reset()
+        .as_ref()
+        .and_then(|resets| resets.get(account_id).copied());
+    if respend_blocked(last, Utc::now().timestamp()) {
+        return Err(ClaimError::JustReset.message().to_string());
+    }
     let request_id = pending
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
         .clone();
     let result = claim_claude_reset(account_id, grant_id, &request_id);
-    if result.as_ref().err().is_none_or(ClaimError::settled) {
+    let settled = result.as_ref().err().is_none_or(ClaimError::settled);
+    if settled {
         *pending = None;
     }
+    if result == Ok("reset") {
+        claude_last_reset()
+            .get_or_insert_with(HashMap::new)
+            .insert(account_id.to_string(), Utc::now().timestamp());
+    }
     drop(pending);
+    // A reset that was spent — or may have been — must not keep being served
+    // from the cache as still banked.
+    if matches!(result, Ok("reset" | "alreadyRedeemed" | "noCredit")) || !settled {
+        crate::live::forget_claude_resets(account_id);
+    }
     // Whatever happened, the account's limits and grants are worth asking
     // about again now rather than after the usual gap.
     crate::live::force_claude_refetch(account_id);
@@ -649,6 +693,17 @@ mod tests {
         assert!(!ClaimError::Unconfirmed.settled());
         assert!(!ClaimError::RequestFailed.settled());
         assert!(ClaimError::CoolingDown.settled());
+        assert!(ClaimError::JustReset.settled());
+    }
+
+    /// One confirm spends one reset: a second claim for the same account is
+    /// held off until the first has had time to show up in the numbers.
+    #[test]
+    fn a_reset_blocks_another_on_the_same_account_for_a_while() {
+        assert!(!respend_blocked(None, NOW));
+        assert!(respend_blocked(Some(NOW), NOW));
+        assert!(respend_blocked(Some(NOW), NOW + CLAUDE_RESPEND_GAP_SECS - 1));
+        assert!(!respend_blocked(Some(NOW), NOW + CLAUDE_RESPEND_GAP_SECS));
     }
 
     /// What decides whether a retry may mint a new request id. A timeout or a

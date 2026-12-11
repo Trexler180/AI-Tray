@@ -79,6 +79,15 @@ pub fn force_claude_refetch(account_id: &str) {
     }
 }
 
+/// Drop the banked-reset block from an account's cached snapshot, so a count
+/// from before a claim isn't offered again while the fresh one is on its way
+/// (or can't be fetched). The next successful fetch puts the real one back.
+pub fn forget_claude_resets(account_id: &str) {
+    if let Some(cached) = claude_cache().get_mut(account_id) {
+        cached.value.resets = None;
+    }
+}
+
 struct Cached<T> {
     fetched_at: i64,
     value: T,

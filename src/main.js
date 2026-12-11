@@ -3179,8 +3179,20 @@ function spinning() {
   return refreshing || Date.now() < spinUntil;
 }
 
-async function refresh() {
-  if (refreshing) return;
+// The collection in flight, if any, so a caller that needs numbers from
+// *after* some change can wait it out and ask again.
+let refreshRun = null;
+
+function refresh() {
+  if (!refreshRun) {
+    refreshRun = collect().finally(() => {
+      refreshRun = null;
+    });
+  }
+  return refreshRun;
+}
+
+async function collect() {
   refreshing = true;
   const started = Date.now();
   const btn = document.getElementById("refreshBtn");
@@ -3384,6 +3396,8 @@ function cancelUseReset() {
 }
 
 async function confirmUseReset(key) {
+  // One claim at a time: each confirm is a separate spend.
+  if (usingReset) return;
   confirmingReset = null;
   resetError = null;
   claudeResetNotice = null;
@@ -3418,10 +3432,18 @@ async function confirmUseReset(key) {
       resetError = String(e);
     }
   }
-  usingReset = null;
   // Pull fresh numbers either way: success drops the spent credit, failure
-  // restores the list so the user can retry.
-  refresh();
+  // restores the list so the user can retry. The buttons stay locked until
+  // they arrive — a card still showing the count from before the claim would
+  // otherwise offer the next reset as if this one hadn't happened. A
+  // collection already running started before the claim, so it doesn't count.
+  render();
+  try {
+    if (refreshRun) await refreshRun;
+    await refresh();
+  } catch (_) {}
+  usingReset = null;
+  render();
 }
 
 // ---------- account visibility ----------
