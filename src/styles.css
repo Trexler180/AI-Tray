@@ -416,56 +416,90 @@ body {
   pointer-events: none;
 }
 /* Burn projection: how much more of the allowance goes before the reset at
-   the current speed, hatched from the fill edge in the direction the bar is
-   moving. Hatching rather than a solid so it reads as a forecast, not as
-   usage that has happened; coloured by how the speed compares with the
-   fastest pace that still lasts the window. */
+   the current speed, from the fill edge in the direction the bar is moving.
+   Drawn as a dimmed stretch, so it reads as "this part will be gone" without
+   a block of loud colour, and a thin underline in the level's colour carries
+   how worried to be. Calm projections get a neutral underline. */
 .bgauge .bproj {
   position: absolute;
   top: 0;
   bottom: 0;
   min-width: 2px;
-  --proj: rgba(255, 255, 255, 0.35);
-  background: repeating-linear-gradient(
-    -45deg,
-    var(--proj) 0 2px,
-    transparent 2px 5px
-  );
+  background: rgba(0, 0, 0, 0.28);
+  box-shadow: inset 0 -2px 0 var(--proj, rgba(255, 255, 255, 0.45));
   pointer-events: none;
 }
 .bgauge .bproj.tight {
-  --proj: rgba(223, 160, 95, 0.7);
+  --proj: var(--warn);
 }
 .bgauge .bproj.over {
-  --proj: rgba(239, 107, 107, 0.8);
+  --proj: var(--danger);
 }
 /* Burn-rate chip, ahead of the reset time: arrows for how hard the window is
-   being pushed, then the speed. */
+   being pushed, then the speed. No backing of its own — it sits on the bar
+   like the rest of the text, with the same shadow. */
 .bgauge .brate {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-right: 6px;
-  padding: 0 4px;
-  border-radius: 4px;
+  margin-right: 7px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  background: rgba(0, 0, 0, 0.32);
-  color: var(--ok);
+  color: #bff0e0;
 }
 .bgauge .brate i {
   font-style: normal;
   letter-spacing: -1px;
 }
 .bgauge .brate.idle {
-  color: var(--muted);
+  color: #cdd5e1;
   font-weight: 500;
+  opacity: 0.8;
 }
 .bgauge .brate.tight {
-  color: var(--warn);
+  color: #ffd9a8;
 }
 .bgauge .brate.over {
-  color: #ff8a8a;
+  color: #ffc2c2;
+}
+/* Live motion: a soft glow sweeping along the fill in the direction usage
+   moves it, once per --flow seconds — faster the harder the window is being
+   spent. The level itself creeps at the estimated speed (see `tickMotion`). */
+.bgauge.moving .bfill {
+  overflow: hidden;
+}
+.bgauge.moving .bfill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.16) 50%,
+    transparent 100%
+  );
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  animation: meter-flow var(--flow, 4s) linear infinite;
+  pointer-events: none;
+}
+/* Draining bars lose ground at the right, so the glow runs leftward. */
+.bgauge.moving.drain .bfill::after {
+  animation-direction: reverse;
+}
+@keyframes meter-flow {
+  from {
+    background-position: -100% 0;
+  }
+  to {
+    background-position: 200% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bgauge.moving .bfill::after {
+    animation: none;
+    background: none;
+  }
 }
 /* Pace line: where the clock has got to inside the window, drawn in the same
    direction as the fill so the two can be compared directly — fill short of the
@@ -2329,6 +2363,25 @@ body {
    Follows the Windows app setting, as the taskbar widget already does. Same
    layout; the tokens and the handful of literal whites flip. */
 @media (prefers-color-scheme: light) {
+  .bgauge .bproj {
+    background: rgba(255, 255, 255, 0.45);
+    box-shadow: inset 0 -2px 0 var(--proj, rgba(0, 0, 0, 0.35));
+  }
+  .bgauge .brate {
+    color: #13775f;
+  }
+  .bgauge .brate.idle {
+    color: inherit;
+  }
+  .bgauge .brate.tight {
+    color: #9a5a12;
+  }
+  .bgauge .brate.over {
+    color: #b42828;
+  }
+  .bgauge.moving .bfill::after {
+    background-image: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.5) 50%, transparent 100%);
+  }
   :root {
     --bg-top: #fbfcfd;
     --bg-bot: #f1f3f6;

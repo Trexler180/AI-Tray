@@ -44,15 +44,25 @@ it. Usage credits have a cap but no clock, so they never show one. Turn it off
 in Settings → Display.
 
 **Burn rate** (Settings → Display, off by default) shows how fast each window
-is being used up right now. A chip next to the reset time gives the speed —
-`›› 14%/h` — measured over the **How far back** reach from the recorded window
+is being used up right now. A chip next to the reset time gives the speed — `››
+14%/h` — measured over the **How far back** reach from the recorded window
 history, and its arrows compare that speed with the fastest pace that still
 lasts until the reset: `›` comfortable, `››` close, `›››` runs out first. A
-hatched stretch from the fill edge shows how much more of the allowance goes
-before the reset at that speed; when it reaches the empty end, the window runs
-out early. Where the "runs out" forecast averages the whole window so far, the
-burn rate follows the recent stretch, so it reacts as soon as you speed up or
-stop. It stays blank until the record covers at least five minutes.
+dimmed stretch from the fill edge, underlined in the arrows' colour, shows how
+much more of the allowance goes before the reset at that speed; when it reaches
+the empty end, the window runs out early. Where the "runs out" forecast
+averages the whole window so far, the burn rate follows the recent stretch, so
+it reacts as soon as you speed up or stop. It stays blank until the record
+covers at least five minutes.
+
+**Live motion** (Settings → Display, off by default, separate from Burn rate)
+animates the meters at their estimated speed. Between refreshes each bar keeps
+moving at its recent speed — never past empty or the reset — and the next
+refresh puts it back on the real figure. A soft glow sweeps along every bar in
+the direction it is moving, quicker the harder that window is being spent, so
+the fastest-burning window stands out even though a bar itself moves well
+under a pixel a minute. Idle and used-up windows stay still, and the glow is
+left out when Windows is set to reduce motion.
 
 ## Meter states and the tray icon
 

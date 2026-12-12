@@ -10,6 +10,8 @@ import {
   codexReserve,
   elapsedPercent,
   esc,
+  estimateUsed,
+  flowSeconds,
   groupKey,
   historyKey,
   meterTier,
@@ -210,4 +212,20 @@ test("burnRate stays quiet when the record can't speak for the reach", () => {
 test("rateText drops the decimal once it stops meaning anything", () => {
   assert.equal(rateText(0.64), "0.6%/h");
   assert.equal(rateText(14.4), "14%/h");
+});
+
+test("estimateUsed carries a meter on at its speed, but not past empty or the reset", () => {
+  const hour = 3600000;
+  assert.equal(estimateUsed(40, 10, hour / 2), 45);
+  assert.equal(estimateUsed(95, 10, hour), 100);
+  assert.equal(estimateUsed(40, 10, hour, hour / 4), 42.5);
+  assert.equal(estimateUsed(40, 10, -hour), 40);
+});
+
+test("flowSeconds sweeps faster the harder a window is spent", () => {
+  assert.equal(flowSeconds(0), null);
+  assert.ok(flowSeconds(40) < flowSeconds(14));
+  assert.ok(flowSeconds(14) < flowSeconds(2));
+  assert.equal(flowSeconds(0.1), 8);
+  assert.equal(flowSeconds(1000), 0.9);
 });

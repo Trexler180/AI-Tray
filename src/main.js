@@ -7,6 +7,8 @@ import {
   codexReserve,
   elapsedPercent,
   esc,
+  estimateUsed,
+  flowSeconds,
   historyKey,
   meterTier,
   rateText,
@@ -82,6 +84,10 @@ let showRecentBurn = localStorage.getItem("showRecentBurn") === "1";
 // speed up or stop. Same source and reach as the recent band, and off by
 // default for the same reason.
 let showBurnRate = localStorage.getItem("showBurnRate") === "1";
+// Live motion: bars carry on at their estimated speed between refreshes, and a
+// glow sweeps along each one faster the harder it is being spent. Its own
+// switch, because movement on screen is not to everyone's taste.
+let meterMotion = localStorage.getItem("meterMotion") === "1";
 // The reaches the band offers. Anything shorter than a quarter of an hour reads
 // as 0% on most windows — the percentages providers report are too coarse to
 // resolve it — and anything longer stops being "recent".
@@ -257,7 +263,7 @@ function recentBurn(key) {
   return showRecentBurn ? recentRecord(key) : null;
 }
 // Whether anything on screen needs the recorder's recent figures.
-const needsRecent = () => showRecentBurn || showBurnRate;
+const needsRecent = () => showRecentBurn || showBurnRate || meterMotion;
 
 // "burning 14%/h over the last 1h — at that speed empty in 2 h 50 min, 1 h 10
 // min before it resets".
@@ -280,6 +286,36 @@ function rateTip(rate, recent, usedPercent) {
 // The chip ahead of the reset time: arrows for how hard the window is being
 // pushed against the fastest pace that still lasts it, then the speed itself.
 const RATE_ARROWS = { calm: "›", tight: "››", over: "›››" };
+// What the motion ticker needs to carry one bar on: where it was read, how
+// fast it is going, when that reading was taken and when the window resets.
+// Null for a bar with nothing to animate — no speed, or an idle one.
+function motionAttrs(rate, usedPercent, g) {
+  const flow = rate && rate.level !== "idle" ? flowSeconds(rate.perHour) : null;
+  if (flow === null) return null;
+  const readAt = (data?.generated_at || Date.now() / 1000) * 1000;
+  const resetAt = typeof g.resets_at === "number" ? g.resets_at * 1000 : "";
+  return `data-motion data-used="${usedPercent}" data-rate="${rate.perHour}" data-read="${readAt}" data-reset="${resetAt}" style="--flow:${flow.toFixed(2)}s"`;
+}
+
+// Moves every animated bar to where it has probably got to by now. The fill's
+// own width transition smooths each step.
+function tickMotion() {
+  if (!meterMotion) return;
+  const now = Date.now();
+  document.querySelectorAll(".bgauge[data-motion]").forEach((el) => {
+    const reset = Number(el.dataset.reset) || Infinity;
+    const used = estimateUsed(
+      Number(el.dataset.used),
+      Number(el.dataset.rate),
+      now - Number(el.dataset.read),
+      reset - Number(el.dataset.read)
+    );
+    const fill = el.querySelector(".bfill");
+    if (fill) fill.style.width = `${meterFillsUp ? used : 100 - used}%`;
+  });
+}
+setInterval(tickMotion, 1000);
+
 function rateChip(rate) {
   if (rate.level === "idle") return `<span class="brate idle">idle</span>`;
   return `<span class="brate ${rate.level}"><i>${RATE_ARROWS[rate.level]}</i>${esc(
@@ -389,14 +425,16 @@ function gauge(label, g, opts = {}) {
   const elapsed = meterPaceLine ? elapsedPercent(g) : null;
   const recent = recentBurn(opts.key);
   // A used-up window has no speed worth showing: its headline is its return.
-  const record = showBurnRate && tier !== "out" ? recentRecord(opts.key) : null;
+  const record =
+    (showBurnRate || meterMotion) && tier !== "out" ? recentRecord(opts.key) : null;
   const rate = burnRate(g, record);
+  const shownRate = showBurnRate ? rate : null;
   const tip = `${usedPercent.toFixed(0)}% used · ${left}% left${
     g.resets_in ? ` · resets in ${esc(g.resets_in)}` : ""
   }${elapsed === null ? "" : ` · ${elapsed.toFixed(0)}% of the window gone`}${
     runsOut === null ? "" : ` · runs out about ${atText(runsOut)} at this pace`
   }${recent === null ? "" : ` · ${recentText(recent)}`}${
-    rate ? ` · ${esc(rateTip(rate, record, usedPercent))}` : ""
+    shownRate ? ` · ${esc(rateTip(rate, record, usedPercent))}` : ""
   }`;
   const tag = {
     low: `<span class="state low">low</span>`,
@@ -408,16 +446,17 @@ function gauge(label, g, opts = {}) {
       : (meterFillsUp
           ? `<b>${usedPercent.toFixed(0)}%</b><span class="sub"> used</span>`
           : `<b>${left}%</b><span class="sub"> left</span>`) + tag;
+  const motion = meterMotion ? motionAttrs(rate, usedPercent, g) : null;
   const bar = meterBar(
-    cls,
+    motion ? `${cls} moving ${meterFillsUp ? "fill" : "drain"}` : cls,
     usedPercent,
     `${esc(label)} ${headline}`,
-    tier === "out" ? backText(g) : rate ? rateChip(rate) + resetText(g) : resetText(g),
+    tier === "out" ? backText(g) : shownRate ? rateChip(rate) + resetText(g) : resetText(g),
     tip,
-    meterAria(label, usedPercent, tip),
+    `${meterAria(label, usedPercent, tip)}${motion ? ` ${motion}` : ""}`,
     elapsed,
     recent?.matched ? recent.spent : null,
-    rate
+    shownRate
   );
   return opts.forecast === false || runsOut === null ? bar : bar + forecastLine(runsOut, g);
 }
@@ -2004,9 +2043,12 @@ function recentRangeRow() {
   const uses = [];
   if (showRecentBurn) uses.push("the highlight");
   if (showBurnRate) uses.push("the burn rate");
+  if (meterMotion) uses.push("the motion");
   const sub = !uses.length
     ? "The stretch the widget's highlight covers"
-    : `The stretch ${uses.join(" and ")} ${uses.length > 1 ? "cover" : "covers"}${
+    : `The stretch ${
+        uses.length > 1 ? `${uses.slice(0, -1).join(", ")} and ${uses.at(-1)}` : uses[0]
+      } ${uses.length > 1 ? "cover" : "covers"}${
         widgetSettings.show_recent ? ", plus the widget's highlight" : ""
       }`;
   return `<div class="grp-row col">
@@ -2409,6 +2451,13 @@ function settingsDisplay() {
     showBurnRate,
     true
   );
+  html += settingRow(
+    "Live motion",
+    "Animate bars at their estimated speed",
+    "data-meter-motion",
+    meterMotion,
+    true
+  );
   if (needsRecent() || widgetSettings.show_recent) html += recentRangeRow();
   if (scopes.length) {
     html += settingRow(
@@ -2422,6 +2471,8 @@ function settingsDisplay() {
   html += `</div>`;
   if (showBurnRate)
     html += `<div class="sec-sub">Burn rate is the speed over that reach. Arrows compare it with the fastest pace that still lasts until the reset: › comfortable, ›› close, ››› runs out first. The hatched stretch is how much more goes before the reset at this speed.</div>`;
+  if (meterMotion)
+    html += `<div class="sec-sub">Live motion carries each bar on at its recent speed between refreshes, and sweeps a glow along it — the faster the glow, the faster that window is going. The next refresh puts the bar back on the real figure.</div>`;
   if (needsRecent())
     html += `<div class="sec-sub">Read from the recorded window history, so it only covers time this app was running — the highlight's tooltip says how far back it can actually speak for.</div>`;
   html += `<div class="grp-label">Layout</div><div class="grp">${compactModeRow()}${trayIconRow()}</div>`;
@@ -2744,6 +2795,7 @@ function render() {
       content.querySelector(focused)?.focus({ preventScroll: true });
     } catch (_) {}
   }
+  tickMotion();
 
   const refreshBtn = document.getElementById("refreshBtn");
   if (refreshBtn) refreshBtn.addEventListener("click", refresh);
@@ -2989,6 +3041,16 @@ function render() {
       // Nothing has been fetched while the band was off, so switching it on has
       // to go and get the figures before the meters can draw them.
       if (showRecentBurn) loadRecentBurn(true);
+      render();
+    })
+  );
+  content.querySelectorAll("[data-meter-motion]").forEach((input) =>
+    input.addEventListener("change", () => {
+      meterMotion = input.checked;
+      try {
+        localStorage.setItem("meterMotion", input.checked ? "1" : "0");
+      } catch (_) {}
+      if (meterMotion) loadRecentBurn(true);
       render();
     })
   );

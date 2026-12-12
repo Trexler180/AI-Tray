@@ -233,3 +233,20 @@ export function burnRate(g, recent, now = Date.now()) {
 export function rateText(perHour) {
   return `${perHour >= 10 ? perHour.toFixed(0) : perHour.toFixed(1)}%/h`;
 }
+
+// ---------- live motion ----------
+// Where a meter has probably got to since it was last read, carrying on at its
+// recent speed. Never past 100%, and never past the reset: after that the
+// window starts over and the next refresh says where it really is.
+export function estimateUsed(used, perHour, sinceMs, untilResetMs = Infinity) {
+  const hours = Math.max(0, Math.min(sinceMs, untilResetMs)) / 3600000;
+  return clamp(used + Math.max(0, perHour) * hours, 0, 100);
+}
+
+// How long one sweep of the glow takes, in seconds: quicker the harder the
+// window is being spent, so speed can be read at a glance even though the bar
+// itself barely moves. Sub-linear so a heavy burn doesn't turn into a strobe.
+export function flowSeconds(perHour) {
+  if (!(perHour > 0)) return null;
+  return clamp(16 / Math.pow(perHour, 0.6), 0.9, 8);
+}
