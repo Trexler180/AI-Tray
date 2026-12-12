@@ -16,6 +16,13 @@ name: Release
 # counts a prerelease as "latest", so stable installs can't see it; only
 # installs set to the nightly channel read the fixed `nightly` release, whose
 # latest.json this workflow repoints at each new nightly.
+#
+# Speed: a nightly doesn't run `cargo test` itself, which would compile the
+# whole backend a second time in debug mode. CI already runs the full suite on
+# the same commit (pushed alongside the tag), and finishes well before the
+# release build does. The nightly is built as a draft, and only published once
+# that CI run has passed; if CI fails, the draft is left unpublished and no
+# install sees it. A stable release still runs the tests here, before building.
 on:
   push:
     tags:
@@ -29,6 +36,8 @@ on:
 
 permissions:
   contents: write
+  # To find and wait on the CI run for this commit.
+  actions: read
 
 jobs:
   release:
@@ -48,11 +57,9 @@ jobs:
           if [[ "$tag" == *-nightly* ]]; then
             echo "label=Nightly" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "draft=false" >> "$GITHUB_OUTPUT"
           else
             echo "label=Stable" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
-            echo "draft=true" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: actions/setup-node@v4
@@ -64,9 +71,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # GitHub scopes a cache to the ref that saved it, and a tag run can only
+      # read its own ref's caches or the default branch's. One tag's cache is
+      # never readable by the next tag, so saving one only spends a minute
+      # uploading ~1 GB that nothing will use. Still restores from the default
+      # branch when it has a cache.
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          save-if: false
 
       - run: npm ci
 
@@ -76,6 +89,7 @@ jobs:
         run: npm test
 
       - name: Verify before publishing
+        if: steps.channel.outputs.label == 'Stable'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - uses: tauri-apps/tauri-action@v0
@@ -94,11 +108,45 @@ jobs:
             Installed copies on the ${{ steps.channel.outputs.label }} channel with automatic
             update checks on will offer this version. To install fresh, download the
             `.exe` setup file below.
-          releaseDraft: ${{ steps.channel.outputs.draft }}
+          # Always a draft at first. Stable stays one until you press Publish;
+          # a nightly is published below once CI has passed.
+          releaseDraft: true
           prerelease: ${{ steps.channel.outputs.prerelease }}
           # Generates latest.json and attaches it to the release. For a stable
           # release this is the file the stable feed resolves to once published.
           uploadUpdaterJson: true
+
+      - name: Wait for CI to pass on this commit
+        if: steps.channel.outputs.label == 'Nightly'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          id=""
+          for _ in $(seq 1 30); do
+            id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$SHA" \
+              --json databaseId -q '.[0].databaseId // empty')
+            [ -n "$id" ] && break
+            sleep 10
+          done
+          if [ -z "$id" ]; then
+            echo "::error::No CI run found for $SHA; leaving the nightly as a draft."
+            exit 1
+          fi
+          if ! gh run watch "$id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null; then
+            echo "::error::CI failed for $SHA; leaving the nightly as a draft."
+            exit 1
+          fi
+
+      - name: Publish the nightly
+        if: steps.channel.outputs.label == 'Nightly'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.channel.outputs.tag }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
 
       - name: Point the nightly feed at this build
         if: steps.channel.outputs.label == 'Nightly'
