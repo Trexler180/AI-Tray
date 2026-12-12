@@ -415,6 +415,58 @@ body {
   box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.5);
   pointer-events: none;
 }
+/* Burn projection: how much more of the allowance goes before the reset at
+   the current speed, hatched from the fill edge in the direction the bar is
+   moving. Hatching rather than a solid so it reads as a forecast, not as
+   usage that has happened; coloured by how the speed compares with the
+   fastest pace that still lasts the window. */
+.bgauge .bproj {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+  --proj: rgba(255, 255, 255, 0.35);
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--proj) 0 2px,
+    transparent 2px 5px
+  );
+  pointer-events: none;
+}
+.bgauge .bproj.tight {
+  --proj: rgba(223, 160, 95, 0.7);
+}
+.bgauge .bproj.over {
+  --proj: rgba(239, 107, 107, 0.8);
+}
+/* Burn-rate chip, ahead of the reset time: arrows for how hard the window is
+   being pushed, then the speed. */
+.bgauge .brate {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: rgba(0, 0, 0, 0.32);
+  color: var(--ok);
+}
+.bgauge .brate i {
+  font-style: normal;
+  letter-spacing: -1px;
+}
+.bgauge .brate.idle {
+  color: var(--muted);
+  font-weight: 500;
+}
+.bgauge .brate.tight {
+  color: var(--warn);
+}
+.bgauge .brate.over {
+  color: #ff8a8a;
+}
 /* Pace line: where the clock has got to inside the window, drawn in the same
    direction as the fill so the two can be compared directly — fill short of the
    line means the allowance is going faster than the window refills it. Kept to

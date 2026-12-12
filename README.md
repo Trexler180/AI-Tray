@@ -43,6 +43,17 @@ short of the line means the allowance is going faster than the window refills
 it. Usage credits have a cap but no clock, so they never show one. Turn it off
 in Settings → Display.
 
+**Burn rate** (Settings → Display, off by default) shows how fast each window
+is being used up right now. A chip next to the reset time gives the speed —
+`›› 14%/h` — measured over the **How far back** reach from the recorded window
+history, and its arrows compare that speed with the fastest pace that still
+lasts until the reset: `›` comfortable, `››` close, `›››` runs out first. A
+hatched stretch from the fill edge shows how much more of the allowance goes
+before the reset at that speed; when it reaches the empty end, the window runs
+out early. Where the "runs out" forecast averages the whole window so far, the
+burn rate follows the recent stretch, so it reacts as soon as you speed up or
+stop. It stays blank until the record covers at least five minutes.
+
 ## Meter states and the tray icon
 
 Meters read in tiers, each with a word as well as a colour: **low** (amber)

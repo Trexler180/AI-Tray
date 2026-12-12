@@ -188,3 +188,48 @@ export function widgetRows(list, pinned = {}) {
     (row) => row.length
   );
 }
+
+// ---------- burn rate ----------
+// How fast one window is being spent, read from what the recorder measured over
+// the recent reach (see `recent_in` in windows_history.rs), and whether that
+// speed outruns the window: the allowance left divided by the time left until
+// it resets is the fastest rate that still lasts, so `ratio` above 1 means the
+// meter empties before the window refills it.
+//
+// Null when there is nothing honest to say: no gauge, no record, a record that
+// stretches too far past the reach to stand for it (`matched`), or one that
+// covers too short a stretch for the providers' whole-percent readings to
+// resolve a speed from.
+export const BURN_MIN_SECONDS = 5 * 60;
+
+export function burnRate(g, recent, now = Date.now()) {
+  if (!g || !recent?.matched) return null;
+  const covered = Number(recent.covered_seconds) || 0;
+  if (covered < BURN_MIN_SECONDS) return null;
+  const perHour = Math.max(0, Number(recent.spent) || 0) / (covered / 3600);
+  const used = clamp(Number(g.used_percent) || 0, 0, 100);
+  const left = 100 - used;
+  const hoursLeft =
+    typeof g.resets_at === "number" ? Math.max(0, (g.resets_at * 1000 - now) / 3600000) : null;
+  // Hours until empty at this speed; Infinity while nothing is being spent.
+  const emptyIn = perHour > 0 ? left / perHour : Infinity;
+  // How much more would go before the reset, capped at what is left.
+  const projected = hoursLeft === null ? null : Math.min(left, perHour * hoursLeft);
+  let ratio = null;
+  if (hoursLeft !== null && hoursLeft > 0) {
+    const sustainable = left / hoursLeft;
+    ratio = sustainable > 0 ? perHour / sustainable : perHour > 0 ? Infinity : 0;
+  }
+  let level;
+  if (perHour < 0.05) level = "idle";
+  else if (ratio === null || ratio < 0.75) level = "calm";
+  else if (ratio < 1) level = "tight";
+  else level = "over";
+  return { perHour, emptyIn, hoursLeft, projected, ratio, level };
+}
+
+// "14%/h", "0.6%/h" — whole percents once the figure is big enough that the
+// decimal is noise.
+export function rateText(perHour) {
+  return `${perHour >= 10 ? perHour.toFixed(0) : perHour.toFixed(1)}%/h`;
+}

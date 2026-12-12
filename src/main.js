@@ -1,5 +1,6 @@
 import {
   accountShown,
+  burnRate,
   clamp,
   claudeAccount,
   CODEX_ACCOUNT,
@@ -8,6 +9,7 @@ import {
   esc,
   historyKey,
   meterTier,
+  rateText,
   runsOutAt,
   tightestLimit,
   widgetRows,
@@ -73,6 +75,13 @@ let meterPaceLine = localStorage.getItem("meterPaceLine") !== "0";
 // Whether the *widget* draws one is its own setting, but the reach is shared —
 // see `recent_minutes` in widget.rs.
 let showRecentBurn = localStorage.getItem("showRecentBurn") === "1";
+// Burn rate: the speed each window is being spent at right now, as a chip on
+// the meter and a hatched stretch of the bar showing how much more goes before
+// the reset at that speed. Unlike the "runs out" forecast, which averages the
+// whole window so far, this reads the recent reach — so it reacts when you
+// speed up or stop. Same source and reach as the recent band, and off by
+// default for the same reason.
+let showBurnRate = localStorage.getItem("showBurnRate") === "1";
 // The reaches the band offers. Anything shorter than a quarter of an hour reads
 // as 0% on most windows — the percentages providers report are too coarse to
 // resolve it — and anything longer stops being "recent".
@@ -240,9 +249,42 @@ const claudeKey = (account, id) => historyKey("claude", account, id);
 // What one window burned lately, as the recorder measured it (see `recent_in`
 // in windows_history.rs). Null when the band is switched off, the gauge has no
 // recorded window behind it, or nothing has been recorded for it yet.
-function recentBurn(key) {
-  if (!showRecentBurn || !key) return null;
+function recentRecord(key) {
+  if (!key) return null;
   return recentBurns?.[key] ?? null;
+}
+function recentBurn(key) {
+  return showRecentBurn ? recentRecord(key) : null;
+}
+// Whether anything on screen needs the recorder's recent figures.
+const needsRecent = () => showRecentBurn || showBurnRate;
+
+// "burning 14%/h over the last 1h — at that speed empty in 2 h 50 min, 1 h 10
+// min before it resets".
+function rateTip(rate, recent, usedPercent) {
+  const span = agoText(recent.covered_seconds * 1000);
+  if (rate.level === "idle") return `burn rate: idle over the last ${span}`;
+  let out = `burning ${rateText(rate.perHour)} over the last ${span}`;
+  if (rate.hoursLeft === null) return out;
+  if (rate.emptyIn < rate.hoursLeft) {
+    out += ` — at that speed empty in ${gapText(rate.emptyIn * 3600)}, ${gapText(
+      (rate.hoursLeft - rate.emptyIn) * 3600
+    )} before it resets`;
+  } else {
+    const spare = Math.max(0, 100 - usedPercent - rate.projected);
+    out += ` — at that speed lasts until the reset with ~${spare.toFixed(0)}% to spare`;
+  }
+  return out;
+}
+
+// The chip ahead of the reset time: arrows for how hard the window is being
+// pushed against the fastest pace that still lasts it, then the speed itself.
+const RATE_ARROWS = { calm: "›", tight: "››", over: "›››" };
+function rateChip(rate) {
+  if (rate.level === "idle") return `<span class="brate idle">idle</span>`;
+  return `<span class="brate ${rate.level}"><i>${RATE_ARROWS[rate.level]}</i>${esc(
+    rateText(rate.perHour)
+  )}</span>`;
 }
 
 // "12% in the last 45m". The span is what the record covers, not what was asked
@@ -270,7 +312,8 @@ function meterBar(
   tip,
   attrs = "",
   elapsedPct = null,
-  recentPct = null
+  recentPct = null,
+  rate = null
 ) {
   const used = Math.min(100, Math.max(0, usedPct));
   const fill = meterFillsUp ? used : 100 - used;
@@ -302,9 +345,20 @@ function meterBar(
       : `<div class="brecent" style="${
           meterFillsUp ? "right" : "left"
         }:${100 - used}%;width:${recent}%"></div>`;
+  // The burn projection: how much more of the allowance goes before the reset
+  // at the current speed, hatched from the fill edge in the direction the bar
+  // is moving. When it reaches the empty end, the window runs out first.
+  const ahead = rate && rate.projected !== null ? Math.min(rate.projected, 100 - used) : 0;
+  const projection =
+    ahead < 0.3
+      ? ""
+      : `<div class="bproj ${rate.level}" style="${
+          meterFillsUp ? "left" : "right"
+        }:${used}%;width:${ahead}%"></div>`;
   return `
     <div class="bgauge ${cls}" title="${tip}" ${attrs}>
       <div class="bfill${empty ? " empty" : ""}" style="width:${empty ? 0 : fill}%"></div>
+      ${projection}
       ${band}
       ${mark}
       <div class="btxt"><span class="bl">${leftHtml}</span><span class="rr">${rightHtml}</span></div>
@@ -334,11 +388,16 @@ function gauge(label, g, opts = {}) {
   const cls = [opts.claude ? "claude" : "", tier === "ok" ? "" : tier].join(" ").trim();
   const elapsed = meterPaceLine ? elapsedPercent(g) : null;
   const recent = recentBurn(opts.key);
+  // A used-up window has no speed worth showing: its headline is its return.
+  const record = showBurnRate && tier !== "out" ? recentRecord(opts.key) : null;
+  const rate = burnRate(g, record);
   const tip = `${usedPercent.toFixed(0)}% used · ${left}% left${
     g.resets_in ? ` · resets in ${esc(g.resets_in)}` : ""
   }${elapsed === null ? "" : ` · ${elapsed.toFixed(0)}% of the window gone`}${
     runsOut === null ? "" : ` · runs out about ${atText(runsOut)} at this pace`
-  }${recent === null ? "" : ` · ${recentText(recent)}`}`;
+  }${recent === null ? "" : ` · ${recentText(recent)}`}${
+    rate ? ` · ${esc(rateTip(rate, record, usedPercent))}` : ""
+  }`;
   const tag = {
     low: `<span class="state low">low</span>`,
     crit: `<span class="state crit">${runsOut === null ? "almost out" : "runs out"}</span>`,
@@ -353,11 +412,12 @@ function gauge(label, g, opts = {}) {
     cls,
     usedPercent,
     `${esc(label)} ${headline}`,
-    tier === "out" ? backText(g) : resetText(g),
+    tier === "out" ? backText(g) : rate ? rateChip(rate) + resetText(g) : resetText(g),
     tip,
     meterAria(label, usedPercent, tip),
     elapsed,
-    recent?.matched ? recent.spent : null
+    recent?.matched ? recent.spent : null,
+    rate
   );
   return opts.forecast === false || runsOut === null ? bar : bar + forecastLine(runsOut, g);
 }
@@ -1914,7 +1974,7 @@ async function loadWindowHistory() {
 // Kept separate from the history above: this is a handful of numbers the meters
 // need on every tab, where the full record is only the timeline's business.
 async function loadRecentBurn(repaint = false) {
-  if (!showRecentBurn) return;
+  if (!needsRecent()) return;
   try {
     recentBurns = await invoke("get_recent_burn", { minutes: recentMinutes() });
   } catch (_) {
@@ -1941,11 +2001,14 @@ async function setPanelExpanded(expanded) {
 // being repeated in the widget's own group, and why it is worth saying out loud
 // that turning it here moves the widget's band too.
 function recentRangeRow() {
-  const sub = !showRecentBurn
+  const uses = [];
+  if (showRecentBurn) uses.push("the highlight");
+  if (showBurnRate) uses.push("the burn rate");
+  const sub = !uses.length
     ? "The stretch the widget's highlight covers"
-    : widgetSettings.show_recent
-      ? "The stretch the highlight covers, here and on the widget"
-      : "The stretch the highlight covers";
+    : `The stretch ${uses.join(" and ")} ${uses.length > 1 ? "cover" : "covers"}${
+        widgetSettings.show_recent ? ", plus the widget's highlight" : ""
+      }`;
   return `<div class="grp-row col">
     <span class="rlab">How far back<span class="rsub">${esc(sub)}</span></span>
     <div class="choices">${RECENT_CHOICES.map(
@@ -2339,7 +2402,14 @@ function settingsDisplay() {
     showRecentBurn,
     true
   );
-  if (showRecentBurn || widgetSettings.show_recent) html += recentRangeRow();
+  html += settingRow(
+    "Burn rate",
+    "Show how fast each window is being used up",
+    "data-meter-rate",
+    showBurnRate,
+    true
+  );
+  if (needsRecent() || widgetSettings.show_recent) html += recentRangeRow();
   if (scopes.length) {
     html += settingRow(
       "Scoped limits",
@@ -2350,7 +2420,9 @@ function settingsDisplay() {
     );
   }
   html += `</div>`;
-  if (showRecentBurn)
+  if (showBurnRate)
+    html += `<div class="sec-sub">Burn rate is the speed over that reach. Arrows compare it with the fastest pace that still lasts until the reset: › comfortable, ›› close, ››› runs out first. The hatched stretch is how much more goes before the reset at this speed.</div>`;
+  if (needsRecent())
     html += `<div class="sec-sub">Read from the recorded window history, so it only covers time this app was running — the highlight's tooltip says how far back it can actually speak for.</div>`;
   html += `<div class="grp-label">Layout</div><div class="grp">${compactModeRow()}${trayIconRow()}</div>`;
   return html;
@@ -2917,6 +2989,16 @@ function render() {
       // Nothing has been fetched while the band was off, so switching it on has
       // to go and get the figures before the meters can draw them.
       if (showRecentBurn) loadRecentBurn(true);
+      render();
+    })
+  );
+  content.querySelectorAll("[data-meter-rate]").forEach((input) =>
+    input.addEventListener("change", () => {
+      showBurnRate = input.checked;
+      try {
+        localStorage.setItem("showBurnRate", input.checked ? "1" : "0");
+      } catch (_) {}
+      if (showBurnRate) loadRecentBurn(true);
       render();
     })
   );

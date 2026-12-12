@@ -6,12 +6,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   accountShown,
+  burnRate,
   codexReserve,
   elapsedPercent,
   esc,
   groupKey,
   historyKey,
   meterTier,
+  rateText,
   runsOutAt,
   tightestLimit,
   widgetRows,
@@ -163,4 +165,49 @@ test("tightestLimit puts the soonest run-out first, whatever its percentage", ()
   ];
   assert.equal(meterTier(weekly, NOW), "crit");
   assert.equal(tightestLimit(limits, NOW).id, "session");
+});
+
+test("burnRate turns recent spend into a speed and says whether it outlasts the window", () => {
+  const now = Date.UTC(2026, 0, 1, 12);
+  const resetsIn = (h) => Math.round(now / 1000 + h * 3600);
+  const hour = (spent) => ({ spent, covered_seconds: 3600, matched: true });
+
+  // 10% an hour with 40% left and 5h to go: empties in 4h, before the reset.
+  const over = burnRate({ used_percent: 60, resets_at: resetsIn(5) }, hour(10), now);
+  assert.equal(over.level, "over");
+  assert.equal(over.perHour, 10);
+  assert.equal(over.emptyIn, 4);
+  assert.equal(over.projected, 40);
+  assert.ok(Math.abs(over.ratio - 1.25) < 1e-9);
+
+  // 2% an hour with 80% left and 5h to go: lasts comfortably.
+  const calm = burnRate({ used_percent: 20, resets_at: resetsIn(5) }, hour(2), now);
+  assert.equal(calm.level, "calm");
+  assert.equal(calm.projected, 10);
+
+  // 7% an hour against a sustainable 8%: lasts, but only just.
+  assert.equal(burnRate({ used_percent: 60, resets_at: resetsIn(5) }, hour(7), now).level, "tight");
+
+  const idle = burnRate({ used_percent: 20, resets_at: resetsIn(5) }, hour(0), now);
+  assert.equal(idle.level, "idle");
+  assert.equal(idle.emptyIn, Infinity);
+
+  // Spent over half an hour is twice the hourly rate.
+  assert.equal(
+    burnRate({ used_percent: 0 }, { spent: 3, covered_seconds: 1800, matched: true }, now).perHour,
+    6
+  );
+});
+
+test("burnRate stays quiet when the record can't speak for the reach", () => {
+  const g = { used_percent: 10 };
+  assert.equal(burnRate(g, null), null);
+  assert.equal(burnRate(null, { spent: 1, covered_seconds: 3600, matched: true }), null);
+  assert.equal(burnRate(g, { spent: 1, covered_seconds: 3600, matched: false }), null);
+  assert.equal(burnRate(g, { spent: 1, covered_seconds: 120, matched: true }), null);
+});
+
+test("rateText drops the decimal once it stops meaning anything", () => {
+  assert.equal(rateText(0.64), "0.6%/h");
+  assert.equal(rateText(14.4), "14%/h");
 });
