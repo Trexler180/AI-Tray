@@ -47,13 +47,18 @@ in Settings → Display.
 is being used up right now. A chip next to the reset time gives the speed — `››
 14%/h` — measured over the **How far back** reach from the recorded window
 history, and its arrows compare that speed with the fastest pace that still
-lasts until the reset: `›` comfortable, `››` close, `›››` runs out first. A
-dimmed stretch from the fill edge, underlined in the arrows' colour, shows how
-much more of the allowance goes before the reset at that speed; when it reaches
-the empty end, the window runs out early. Where the "runs out" forecast
-averages the whole window so far, the burn rate follows the recent stretch, so
-it reacts as soon as you speed up or stop. It stays blank until the record
-covers at least five minutes.
+lasts until the reset: `›` comfortable, `››` close, `›››` runs out first. Where
+the "runs out" forecast averages the whole window so far, the burn rate follows
+the recent stretch, so it reacts as soon as you speed up or stop. It stays
+blank until the record covers at least five minutes; a window that opened
+within that reach counts from 0% at its start, so a fresh session gets a speed
+as soon as it is five minutes old.
+
+**Run-out projection** (Settings → Display, its own switch) shades how much
+more of each bar goes before the reset at that same speed: a dimmed stretch
+from the fill edge, underlined in grey when some will be left, amber when it is
+close, and red when the window runs out first — the shading then reaches the
+empty end. Until it is set, it follows Burn rate.
 
 **Live motion** (Settings → Display, off by default, separate from Burn rate)
 animates the meters at their estimated speed. Between refreshes each bar keeps

@@ -78,12 +78,18 @@ let meterPaceLine = localStorage.getItem("meterPaceLine") !== "0";
 // see `recent_minutes` in widget.rs.
 let showRecentBurn = localStorage.getItem("showRecentBurn") === "1";
 // Burn rate: the speed each window is being spent at right now, as a chip on
-// the meter and a hatched stretch of the bar showing how much more goes before
-// the reset at that speed. Unlike the "runs out" forecast, which averages the
+// the meter. Unlike the "runs out" forecast, which averages the
 // whole window so far, this reads the recent reach — so it reacts when you
 // speed up or stop. Same source and reach as the recent band, and off by
 // default for the same reason.
 let showBurnRate = localStorage.getItem("showBurnRate") === "1";
+// Run-out projection: a dimmed stretch of the bar, underlined in the level's
+// colour, showing how much more goes before the reset at that same speed. Its
+// own switch so the speed can be read without the bar being drawn over. Until
+// it has been set, it follows Burn rate, which used to include it.
+const storedProjection = localStorage.getItem("showBurnProjection");
+let showBurnProjection =
+  storedProjection === null ? showBurnRate : storedProjection === "1";
 // Live motion: bars carry on at their estimated speed between refreshes, and a
 // glow sweeps along each one faster the harder it is being spent. Its own
 // switch, because movement on screen is not to everyone's taste.
@@ -263,7 +269,7 @@ function recentBurn(key) {
   return showRecentBurn ? recentRecord(key) : null;
 }
 // Whether anything on screen needs the recorder's recent figures.
-const needsRecent = () => showRecentBurn || showBurnRate || meterMotion;
+const needsRecent = () => showRecentBurn || showBurnRate || showBurnProjection || meterMotion;
 
 // "burning 14%/h over the last 1h — at that speed empty in 2 h 50 min, 1 h 10
 // min before it resets".
@@ -382,7 +388,7 @@ function meterBar(
           meterFillsUp ? "right" : "left"
         }:${100 - used}%;width:${recent}%"></div>`;
   // The burn projection: how much more of the allowance goes before the reset
-  // at the current speed, hatched from the fill edge in the direction the bar
+  // at the current speed, dimmed from the fill edge in the direction the bar
   // is moving. When it reaches the empty end, the window runs out first.
   const ahead = rate && rate.projected !== null ? Math.min(rate.projected, 100 - used) : 0;
   const projection =
@@ -426,15 +432,18 @@ function gauge(label, g, opts = {}) {
   const recent = recentBurn(opts.key);
   // A used-up window has no speed worth showing: its headline is its return.
   const record =
-    (showBurnRate || meterMotion) && tier !== "out" ? recentRecord(opts.key) : null;
+    (showBurnRate || showBurnProjection || meterMotion) && tier !== "out"
+      ? recentRecord(opts.key)
+      : null;
   const rate = burnRate(g, record);
   const shownRate = showBurnRate ? rate : null;
+  const projectedRate = showBurnProjection ? rate : null;
   const tip = `${usedPercent.toFixed(0)}% used · ${left}% left${
     g.resets_in ? ` · resets in ${esc(g.resets_in)}` : ""
   }${elapsed === null ? "" : ` · ${elapsed.toFixed(0)}% of the window gone`}${
     runsOut === null ? "" : ` · runs out about ${atText(runsOut)} at this pace`
   }${recent === null ? "" : ` · ${recentText(recent)}`}${
-    shownRate ? ` · ${esc(rateTip(rate, record, usedPercent))}` : ""
+    shownRate || projectedRate ? ` · ${esc(rateTip(rate, record, usedPercent))}` : ""
   }`;
   const tag = {
     low: `<span class="state low">low</span>`,
@@ -456,7 +465,7 @@ function gauge(label, g, opts = {}) {
     `${meterAria(label, usedPercent, tip)}${motion ? ` ${motion}` : ""}`,
     elapsed,
     recent?.matched ? recent.spent : null,
-    shownRate
+    projectedRate
   );
   return opts.forecast === false || runsOut === null ? bar : bar + forecastLine(runsOut, g);
 }
@@ -2043,6 +2052,7 @@ function recentRangeRow() {
   const uses = [];
   if (showRecentBurn) uses.push("the highlight");
   if (showBurnRate) uses.push("the burn rate");
+  if (showBurnProjection) uses.push("the projection");
   if (meterMotion) uses.push("the motion");
   const sub = !uses.length
     ? "The stretch the widget's highlight covers"
@@ -2452,6 +2462,13 @@ function settingsDisplay() {
     true
   );
   html += settingRow(
+    "Run-out projection",
+    "Shade how much more goes before the reset",
+    "data-meter-projection",
+    showBurnProjection,
+    true
+  );
+  html += settingRow(
     "Live motion",
     "Animate bars at their estimated speed",
     "data-meter-motion",
@@ -2470,7 +2487,9 @@ function settingsDisplay() {
   }
   html += `</div>`;
   if (showBurnRate)
-    html += `<div class="sec-sub">Burn rate is the speed over that reach. Arrows compare it with the fastest pace that still lasts until the reset: › comfortable, ›› close, ››› runs out first. The hatched stretch is how much more goes before the reset at this speed.</div>`;
+    html += `<div class="sec-sub">Burn rate is the speed over that reach. Arrows compare it with the fastest pace that still lasts until the reset: › comfortable, ›› close, ››› runs out first.</div>`;
+  if (showBurnProjection)
+    html += `<div class="sec-sub">The run-out projection shades how much more of each bar goes before the reset at that speed. Its underline is grey when there will be some left, amber when it is close, and red when the window runs out first — the shading then reaches the empty end.</div>`;
   if (meterMotion)
     html += `<div class="sec-sub">Live motion carries each bar on at its recent speed between refreshes, and sweeps a glow along it — the faster the glow, the faster that window is going. The next refresh puts the bar back on the real figure.</div>`;
   if (needsRecent())
@@ -3051,6 +3070,16 @@ function render() {
         localStorage.setItem("meterMotion", input.checked ? "1" : "0");
       } catch (_) {}
       if (meterMotion) loadRecentBurn(true);
+      render();
+    })
+  );
+  content.querySelectorAll("[data-meter-projection]").forEach((input) =>
+    input.addEventListener("change", () => {
+      showBurnProjection = input.checked;
+      try {
+        localStorage.setItem("showBurnProjection", input.checked ? "1" : "0");
+      } catch (_) {}
+      if (showBurnProjection) loadRecentBurn(true);
       render();
     })
   );

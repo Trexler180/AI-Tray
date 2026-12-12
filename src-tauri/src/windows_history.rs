@@ -336,14 +336,14 @@ pub fn recent_in(
     let mut out = HashMap::new();
 
     for series in &history.series {
-        let Some(samples) = series
+        let Some(instance) = series
             .instances
             .last()
-            .map(|instance| &instance.samples)
-            .filter(|samples| !samples.is_empty())
+            .filter(|instance| !instance.samples.is_empty())
         else {
             continue;
         };
+        let samples = with_window_start(instance, from);
 
         // The last reading taken at or before the range opened is the baseline;
         // every sample after it is inside the range.
@@ -374,6 +374,25 @@ pub fn recent_in(
         );
     }
     out
+}
+
+/// A window that opened inside the range started at 0%, so its start counts as
+/// a reading: without it, a fresh window would have no speed until the app had
+/// watched it climb for a while, even though everything on its meter was spent
+/// since it opened. Only when the start is inside the range (so the figure can
+/// never reach further back than asked) and before the first reading (the
+/// start is derived from the reset time, which some providers let drift).
+fn with_window_start(instance: &WindowInstance, from: i64) -> Vec<Sample> {
+    let first = instance.samples[0];
+    let mut samples = Vec::with_capacity(instance.samples.len() + 1);
+    if instance.start >= from && instance.start < first.at && first.used > 0.0 {
+        samples.push(Sample {
+            at: instance.start,
+            used: 0.0,
+        });
+    }
+    samples.extend_from_slice(&instance.samples);
+    samples
 }
 
 pub fn clear() -> std::io::Result<()> {
@@ -565,6 +584,38 @@ mod tests {
         assert_eq!(got.spent, 0.0);
         // The record starts 50 minutes in, so that is all it can speak for.
         assert_eq!(got.covered_seconds, 50 * 60);
+    }
+
+    /// Like `series_with`, for a window that opened `started` minutes ago.
+    fn burn_since(now: i64, started: i64, samples: &[(i64, f64)], minutes: i64) -> RecentBurn {
+        let mut history = series_with(now, samples);
+        history.series[0].instances[0].start = now - started * 60;
+        recent_in(&history, minutes, now)
+            .remove("codex||session")
+            .expect("the series is on record")
+    }
+
+    #[test]
+    fn a_window_that_opened_inside_the_range_counts_from_zero_at_its_start() {
+        let now = 1_800_000_000;
+        // Opened 8 minutes ago; first seen 2 minutes ago, already at 7%.
+        let got = burn_since(now, 8, &[(2, 7.0), (0, 9.0)], 60);
+        assert_eq!(got.spent, 9.0);
+        assert_eq!(got.covered_seconds, 8 * 60);
+        assert!(got.matched);
+    }
+
+    #[test]
+    fn a_window_start_before_the_range_or_after_the_first_reading_is_ignored() {
+        let now = 1_800_000_000;
+        // Opened before the range: the record speaks for itself as before.
+        let got = burn_since(now, 90, &[(8, 40.0), (0, 45.0)], 60);
+        assert_eq!(got.spent, 5.0);
+        assert_eq!(got.covered_seconds, 8 * 60);
+        // A start that drifted past the first reading is not a reading.
+        let got = burn_since(now, 3, &[(8, 40.0), (0, 45.0)], 60);
+        assert_eq!(got.spent, 5.0);
+        assert_eq!(got.covered_seconds, 8 * 60);
     }
 
     #[test]
