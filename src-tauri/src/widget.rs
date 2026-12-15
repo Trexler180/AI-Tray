@@ -517,7 +517,7 @@ fn apply_native_styles(window: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn apply_native_styles(_window: &tauri::WebviewWindow) {}
 
-/// The widget's HWND, for the foreground hook below. The hook callback is a
+/// The widget's HWND, for the window-event hooks below. The hook callback is a
 /// bare `extern "system"` function with nowhere to carry state, so the handle
 /// has to reach it through a static.
 #[cfg(windows)]
@@ -558,65 +558,129 @@ fn raise(raw: isize) {
     }
 }
 
-/// Something took the foreground — which, when it's the taskbar, is exactly the
-/// moment the widget gets buried inside the topmost band. Reclaiming here is
-/// both faster than polling (it happens on the event, not up to a tick later)
-/// and free when nothing is happening.
+/// True when a taskbar sits above the widget in the z-order — the one thing
+/// the widget exists to stay on top of. Walks up from the widget rather than
+/// down from the top: the widget lives near the head of the topmost band, so
+/// this is a handful of hops, and it stops at the first taskbar it meets.
 #[cfg(windows)]
-unsafe extern "system" fn on_foreground_changed(
+fn buried_by_taskbar(raw: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindow, GW_HWNDPREV};
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let mut w = GetWindow(raw as _, GW_HWNDPREV);
+        // A guard, not a budget: the walk ends at the top of the z-order long
+        // before this, but a list being reshuffled mid-walk shouldn't spin.
+        for _ in 0..512 {
+            if w.is_null() {
+                return false;
+            }
+            let mut class = [0u16; 32];
+            let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
+            if n > 0
+                && matches!(
+                    String::from_utf16_lossy(&class[..n as usize]).as_str(),
+                    "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                )
+            {
+                return true;
+            }
+            w = GetWindow(w, GW_HWNDPREV);
+        }
+    }
+    false
+}
+
+/// Both hooks land here.
+///
+/// A foreground change is the classic moment the widget gets buried, so it
+/// reclaims the top unconditionally, as it always has.
+///
+/// That alone leaves a gap: clicking the taskbar makes it foreground *and*
+/// raises it, but the raise can land after the foreground event has already
+/// been handled, burying the widget until the ticker's next pass — the "gone
+/// for a second" flicker. So z-order changes are watched too. Those arrive for
+/// every window shuffle on the desktop, so they only act when the taskbar has
+/// actually ended up on top of the widget; that keeps the widget from
+/// fighting other always-on-top windows for the top spot. Our own raise
+/// doesn't echo back here — the hooks skip events from this process.
+#[cfg(windows)]
+unsafe extern "system" fn on_win_event(
     _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: windows_sys::Win32::Foundation::HWND,
+    event: u32,
+    hwnd: windows_sys::Win32::Foundation::HWND,
     _id_object: i32,
     _id_child: i32,
     _thread: u32,
     _time: u32,
 ) {
-    raise(WIDGET_HWND.load(std::sync::atomic::Ordering::Relaxed));
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, EVENT_OBJECT_REORDER};
+    let raw = WIDGET_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if event == EVENT_OBJECT_REORDER {
+        // Top-level windows report their reorders against the desktop; any
+        // other source is some app rearranging its own child windows.
+        if hwnd != GetDesktopWindow() || !buried_by_taskbar(raw) {
+            return;
+        }
+    }
+    raise(raw);
 }
 
-/// Install the foreground hook. Out-of-context, so nothing is injected into
-/// other processes — the callback is delivered to this thread's message queue,
-/// which is why it has to be installed on the thread running the event loop.
+/// The installed hooks: foreground changes, then z-order changes. Out-of-
+/// context, so nothing is injected into other processes — the callbacks are
+/// delivered to this thread's message queue, which is why they have to be
+/// installed on the thread running the event loop.
 #[cfg(windows)]
-static HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static HOOKS: [std::sync::atomic::AtomicIsize; 2] = [
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+];
 
 #[cfg(windows)]
 pub fn install_foreground_hook() {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS,
     };
-    if HOOK.load(Ordering::Relaxed) != 0 {
-        return;
-    }
-    unsafe {
-        let hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            std::ptr::null_mut(),
-            Some(on_foreground_changed),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        HOOK.store(hook as isize, Ordering::Relaxed);
+    for (slot, event) in HOOKS
+        .iter()
+        .zip([EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_REORDER])
+    {
+        if slot.load(Ordering::Relaxed) != 0 {
+            continue;
+        }
+        unsafe {
+            let hook = SetWinEventHook(
+                event,
+                event,
+                std::ptr::null_mut(),
+                Some(on_win_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            slot.store(hook as isize, Ordering::Relaxed);
+        }
     }
 }
 
-/// Release the hook on the way out. Windows would reclaim it at process exit
-/// anyway, but an installed hook is a global resource and handing it back
+/// Release the hooks on the way out. Windows would reclaim them at process
+/// exit anyway, but an installed hook is a global resource and handing it back
 /// explicitly is the honest thing — it also makes install/uninstall symmetric
 /// if the widget ever becomes something that can be torn down and rebuilt.
 #[cfg(windows)]
 pub fn uninstall_foreground_hook() {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::Accessibility::UnhookWinEvent;
-    let hook = HOOK.swap(0, Ordering::Relaxed);
-    if hook != 0 {
-        unsafe {
-            UnhookWinEvent(hook as _);
+    for slot in &HOOKS {
+        let hook = slot.swap(0, Ordering::Relaxed);
+        if hook != 0 {
+            unsafe {
+                UnhookWinEvent(hook as _);
+            }
         }
     }
     forget_window();
@@ -775,11 +839,11 @@ pub fn apply(app: &tauri::AppHandle) {
 
 /// Reposition and duck under fullscreen apps.
 ///
-/// Z-order is *not* this loop's job — the foreground hook handles that, on the
-/// event and for free. What's left are the things Windows doesn't announce: a
+/// Z-order is *not* this loop's job — the window-event hooks handle that, on
+/// the event and for free. What's left are the things Windows doesn't announce: a
 /// resolution change, a taskbar that grew an icon, an app going fullscreen. A
 /// lazy pass is plenty for those, and it doubles as the safety net for the rare
-/// re-order that arrives without a foreground change.
+/// re-order the hooks don't hear about.
 const TICK_SECS: u64 = 3;
 
 pub fn start_ticker(app: tauri::AppHandle) {
