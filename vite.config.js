@@ -1,8 +1,20 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
+// Puts dev/demo.js in front of both pages, so `npm run dev` opens the panel and
+// the widget in an ordinary browser with invented numbers behind them. `serve`
+// keeps it out of builds, and the script itself steps aside inside the app.
+const demoBackend = {
+  name: "demo-backend",
+  apply: "serve",
+  transformIndexHtml: () => [
+    { tag: "script", attrs: { src: "/dev/demo.js" }, injectTo: "head-prepend" },
+  ],
+};
+
 // Tauri expects a fixed dev port and no clearScreen so Rust logs stay visible.
 export default defineConfig({
+  plugins: [demoBackend],
   clearScreen: false,
   server: {
     port: 1420,
