@@ -77,9 +77,7 @@ fn save(store: &DirStore) -> std::io::Result<()> {
 
 /// The built-in default Claude config directory, `~/.claude`.
 pub fn home_dir() -> Option<PathBuf> {
-    let mut p = dirs::home_dir()?;
-    p.push(".claude");
-    Some(p)
+    Some(crate::util::home_dir()?.join(".claude"))
 }
 
 /// The credentials file inside a Claude config directory.

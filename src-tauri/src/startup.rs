@@ -50,6 +50,10 @@ fn persist(settings: &StartupSettings) -> Result<(), String> {
 
 /// Bring the OS registration in line with the stored choice.
 fn register(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    // The entry is the installed app's.
+    if crate::util::sandbox().is_some() {
+        return Err("not available while AI_USAGE_HOME is set".to_string());
+    }
     let launcher = app.autolaunch();
     if enabled {
         launcher.enable().map_err(|e| e.to_string())

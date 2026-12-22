@@ -313,7 +313,7 @@ pub fn claude_user_agent() -> &'static str {
 
 /// Newest version folder of the native installer (`~/.local/share/claude/versions`).
 fn installed_claude_version() -> Option<String> {
-    let dir = dirs::home_dir()?.join(".local/share/claude/versions");
+    let dir = crate::util::home_dir()?.join(".local/share/claude/versions");
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -479,7 +479,7 @@ fn claim_slot(slots: &'static ClaimSlots, key: &str) -> ClaimSlot {
 /// default `~/.claude`.
 fn claude_account_config_path(dir: &std::path::Path, is_default: bool) -> Option<PathBuf> {
     if is_default {
-        Some(dirs::home_dir()?.join(".claude.json"))
+        Some(crate::util::home_dir()?.join(".claude.json"))
     } else {
         Some(dir.join(".claude.json"))
     }

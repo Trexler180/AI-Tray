@@ -604,11 +604,18 @@ fn open_panel(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            // A second launch just pops the existing panel.
-            toggle_window(app, None);
-        }))
+    let mut builder = tauri::Builder::default();
+    match util::sandbox() {
+        // The pages keep things too, and two apps must not share them.
+        Some(home) => std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", home.join("webview")),
+        None => {
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+                // A second launch just pops the existing panel.
+                toggle_window(app, None);
+            }));
+        }
+    }
+    builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -674,24 +681,27 @@ pub fn run() {
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
 
-            register_notification_aumid(
-                &app.config().identifier,
-                app.config()
-                    .product_name
-                    .as_deref()
-                    .unwrap_or("AI Usage Tray"),
-            );
+            // What leaves a mark on the machine itself is for the installed app.
+            if util::sandbox().is_none() {
+                register_notification_aumid(
+                    &app.config().identifier,
+                    app.config()
+                        .product_name
+                        .as_deref()
+                        .unwrap_or("AI Usage Tray"),
+                );
 
-            // Start on login, per the user's choice. While on, this keeps the
-            // registry entry pointed at wherever the app currently lives.
-            startup::apply_on_launch(app.handle());
+                // Start on login, per the user's choice. While on, this keeps
+                // the registry entry pointed at wherever the app currently
+                // lives.
+                startup::apply_on_launch(app.handle());
+                updates::start_update_ticker(app.handle().clone());
+            }
 
             let handle = app.handle().clone();
             let _ = alerts::start_usage_watcher(&handle);
             alerts::start_alert_ticker(handle.clone());
             alerts::refresh_for_alerts(handle);
-
-            updates::start_update_ticker(app.handle().clone());
 
             // The icon, tooltip and menu start plain and are redrawn by
             // `tray::update` from every snapshot the app collects.

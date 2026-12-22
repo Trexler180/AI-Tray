@@ -3,13 +3,30 @@ use chrono::{Duration, Local};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// A folder to use in place of the home directory, from `AI_USAGE_HOME`.
+///
+/// With it set, everything the app reads or keeps is in there: the CLIs' logs
+/// and sign-ins, its own settings and indexes. It also leaves the machine alone,
+/// so no start on login and no updates. That is what makes it safe to run a
+/// build beside the installed app, which would otherwise share its files and
+/// race it to refresh the CLIs' tokens.
+pub fn sandbox() -> Option<PathBuf> {
+    std::env::var_os("AI_USAGE_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The home directory, where the CLIs keep their folders.
+pub fn home_dir() -> Option<PathBuf> {
+    sandbox().or_else(dirs::home_dir)
+}
+
 /// This app's own configuration directory (`%APPDATA%\AI Usage Tray` on Windows),
 /// falling back to the home directory on systems without a config dir. Holds the
 /// settings files and the derived history indexes.
 pub fn config_dir() -> Option<PathBuf> {
-    let mut root = dirs::config_dir().or_else(dirs::home_dir)?;
-    root.push("AI Usage Tray");
-    Some(root)
+    let root = sandbox().or_else(dirs::config_dir).or_else(dirs::home_dir)?;
+    Some(root.join("AI Usage Tray"))
 }
 
 /// The Codex CLI's home: `CODEX_HOME` when it names a real folder, otherwise
@@ -17,12 +34,11 @@ pub fn config_dir() -> Option<PathBuf> {
 /// watcher — resolves through here, so they can never disagree about which
 /// install they are looking at.
 pub fn codex_home() -> Option<PathBuf> {
-    if let Some(root) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
-        if root.is_dir() {
-            return Some(root);
-        }
+    let named = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    if let Some(root) = named.filter(|root| sandbox().is_none() && root.is_dir()) {
+        return Some(root);
     }
-    Some(dirs::home_dir()?.join(".codex"))
+    Some(home_dir()?.join(".codex"))
 }
 
 /// Write a file by filling a sibling temp file and renaming it over the target,
