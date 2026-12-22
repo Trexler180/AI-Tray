@@ -20,7 +20,9 @@ import {
 } from "../src/screens.js";
 import { settingsScreen } from "../src/settings.js";
 
-const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+// With the line ends made one kind: git checks text out with CRLF on Windows.
+const read = (path) =>
+  readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 // The demo as its page would load it, with only as much of a page as it needs.
 function backend(scene) {
