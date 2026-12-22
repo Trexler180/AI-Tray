@@ -278,7 +278,8 @@ fn reset_for(usage: &Usage, limit: &Limit) -> Option<(String, u64)> {
         Provider::Codex => {
             let resets = usage.codex.resets.as_ref().filter(|r| r.available)?;
             let credits: Vec<_> = resets.credits.iter().filter(|c| c.status == "available").collect();
-            let first = credits.first()?;
+            // The first to lapse is the first to go, as in the panel.
+            let first = credits.iter().min_by_key(|c| c.expires_at.unwrap_or(i64::MAX))?;
             Some((format!("codex:{}", first.id), credits.len() as u64))
         }
         Provider::Claude => {
@@ -636,6 +637,31 @@ mod tests {
             .map(|(g, l)| limit(g, Provider::Claude, l, now))
             .collect();
         assert!(tooltip(&limits, now).encode_utf16().count() <= TOOLTIP_MAX);
+    }
+
+    #[test]
+    fn the_menu_offers_the_reset_that_lapses_first() {
+        let now = 1_800_000_000;
+        let credit = |id: &str, status: &str, expires_at: Option<i64>| crate::models::ResetCredit {
+            id: id.to_string(),
+            status: status.to_string(),
+            expires_at,
+            ..Default::default()
+        };
+        let mut usage = Usage::default();
+        usage.codex.resets = Some(crate::models::CodexResets {
+            available: true,
+            available_count: 3,
+            credits: vec![
+                credit("late", "available", Some(now + 20 * 86_400)),
+                credit("spent", "redeemed", Some(now + 86_400)),
+                credit("whenever", "available", None),
+                credit("soon", "available", Some(now + 3 * 86_400)),
+            ],
+        });
+        let full = gauge(100.0, 300, 600, now);
+        let out = limit(&full, Provider::Codex, "Codex", now);
+        assert_eq!(reset_for(&usage, &out), Some(("codex:soon".to_string(), 3)));
     }
 
     #[test]

@@ -55,6 +55,9 @@ export const prefs = {
   compactOverview: stored("compactOverview") || "auto",
   settingsSection: stored("settingsSection") || "alerts",
   windowRange: stored("windowRange") || "day",
+  // The value card's days and breakdown. Shut until asked for: the limits are
+  // what a tab is opened to see, and with both the panel is as tall as it goes.
+  valueOpen: storedSwitch("valueOpen", false),
   valueScope: stored("valueScope") || "today",
   valueBy: stored("valueBy") || "projects",
 };
@@ -245,8 +248,11 @@ export function limitsInPlay() {
 }
 
 // ---------- resets ----------
+// The first to lapse is the first to go.
 export const codexResets = (cx) =>
-  (cx?.resets?.credits || []).filter((credit) => credit.status === "available");
+  (cx?.resets?.credits || [])
+    .filter((credit) => credit.status === "available")
+    .sort((a, b) => (a.expires_at ?? Infinity) - (b.expires_at ?? Infinity) || 0);
 export const claudeResetCount = (a) => (a.live && a.resets?.next_credit_id ? a.resets.available_count || 0 : 0);
 
 // The reset that would refill one of the windows above, as the key its confirm

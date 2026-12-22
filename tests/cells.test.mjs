@@ -87,6 +87,36 @@ test("a name is shortened by the word, never through one", () => {
   assert.equal(nameFor("Codex", upTo(3)), "C");
 });
 
+test("two accounts on one plan don't end up under one name", () => {
+  const upTo = (n) => (text) => text.length <= n;
+  const pair = ["Pro · .claude", "Pro · .claude-work"];
+  const names = (labels, n) => labels.map((label, i) => nameFor(label, upTo(n), labels.filter((_, k) => k !== i)));
+  assert.deepEqual(names(["Codex", ...pair], 8), ["Codex", "Pro", "work"]);
+  assert.deepEqual(names(["Codex", ...pair], 20), ["Codex", ...pair]);
+  // By whatever is different, wherever in the name it is.
+  assert.deepEqual(names(["Max · .claude", "Team · .claude-work"], 5), ["Max", "Team"]);
+  assert.deepEqual(names(["Lab North", "Lab South"], 6), ["North", "South"]);
+  // The same name twice is what they were called.
+  assert.deepEqual(names(["Main One", "Main One"], 5), ["Main", "Main"]);
+  // And so it is on the bar, where the other one is a row away.
+  const list = widgetCells(usage({ primary: gauge(30) }, pair.map((label, i) => claude(String(i), label, gauge(10), null))), null);
+  assert.deepEqual(labels(draw(list, { fits: room(8), opts: { account_rows: { codex: "top", "claude:0": "bottom", "claude:1": "bottom" } } })), [
+    "Codex",
+    "Pro",
+    "work",
+  ]);
+});
+
+test("the pace mark waits until there is a pace", () => {
+  const mark = (leftMs, options) =>
+    draw(widgetCells(usage({ primary: gauge(0, leftMs) }), null), options).match(/<i class="(\w*)" style="--p:([^"]*)"/)?.slice(1);
+  assert.equal(mark(5 * HOUR), undefined);
+  assert.equal(mark(5 * HOUR, { fillsUp: false }), undefined);
+  assert.deepEqual(mark(4 * HOUR), ["", "20%"]);
+  // Over the filled part it takes the other tone.
+  assert.deepEqual(mark(4 * HOUR, { fillsUp: false }), ["on", "80%"]);
+});
+
 test("figures are on every bar or on none", () => {
   const list = widgetCells(usage({ primary: gauge(30) }, [claude("a", "Research", gauge(10), null)]), null);
   assert.deepEqual(labels(draw(list, { fits: room(20) })), ["Codex 30%", "Research 10%"]);
@@ -129,6 +159,9 @@ test("the recent band needs its switch, a record that fits, and enough to see", 
   assert.equal(band({ spent: 0.2, matched: true }), undefined);
   // Never longer than the bar it's part of.
   assert.equal(band({ spent: 90, matched: true }), "40%");
+  // Past the end of a bar that drains, where it needs another tone.
+  const draining = draw(list, { opts: { show_recent: true }, burns: { "codex||session": { spent: 9, matched: true } }, fillsUp: false });
+  assert.match(draining, /<s style="left:60%;width:9%" class="gone">/);
 });
 
 test("accounts go on the rows they were pinned to", () => {

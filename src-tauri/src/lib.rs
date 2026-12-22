@@ -79,7 +79,7 @@ fn glass_enabled(state: tauri::State<'_, Glass>) -> bool {
 /// on a screen without the room.
 const WIDTH: f64 = 380.0;
 const WIDE_WIDTH: f64 = 940.0;
-const MIN_HEIGHT: f64 = 360.0;
+const MIN_HEIGHT: f64 = 300.0;
 const MAX_HEIGHT: f64 = 760.0;
 /// Air between the panel and the taskbar or the edges of the screen, which is
 /// what Windows' own flyouts leave.
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn sizes_are_limited_by_the_design_and_then_by_the_screen() {
-        assert_eq!(ROOM.size(WIDTH, 100.0), (380, 360));
+        assert_eq!(ROOM.size(WIDTH, 100.0), (380, 300));
         assert_eq!(ROOM.size(WIDTH, 5000.0), (380, 760));
         let laptop = Room { right: 1354, bottom: 708, scale: 1.25, ..ROOM };
         assert_eq!(laptop.size(WIDTH, 760.0), (475, 696));

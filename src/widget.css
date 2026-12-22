@@ -1,47 +1,48 @@
 /* The taskbar widget. The hues are the panel's (styles.css), so both windows stay
-   one design. Colour comes in pairs, --a and --b being the two ends of a fill,
-   and --ink is what reads on top of it. */
+   one design, but deeper: here a name sits on the fill, nine pixels tall, and
+   white on a deep colour is far easier to read at that size than black on a
+   bright one. --a and --b are the two ends of a fill, and --pale is the tint of
+   it that marks what went lately. */
 
 :root {
-  --codex-a: #14ab9f;
-  --codex-b: #3be0cb;
-  --claude-a: #e0813f;
-  --claude-b: #ffb27a;
-  --low-a: #d3932d;
-  --low-b: #ffd382;
-  --crit-a: #e8525c;
-  --crit-b: #ff8a90;
-  /* Recent usage: the one saturated hue no bar is made of. */
-  --lately: #9d86ff;
+  --codex-a: #0a746a;
+  --codex-b: #0d857a;
+  --codex-pale: #8ff0e2;
+  --claude-a: #a94e19;
+  --claude-b: #bd5c22;
+  --claude-pale: #ffd2b0;
+  --low-a: #8a5a10;
+  --low-b: #9c6614;
+  --low-pale: #ffe0a3;
+  --crit-a: #b32a36;
+  --crit-b: #c93743;
+  --crit-pale: #ffc4c8;
   /* Resolved against the taskbar and not a page: the widget sits on the bar, so
      it takes the bar's light or dark. */
-  --track: rgba(255, 255, 255, 0.15);
-  --low-track: rgba(255, 200, 110, 0.24);
-  --crit-track: rgba(255, 110, 120, 0.3);
+  --track: rgba(255, 255, 255, 0.13);
+  --low-track: rgba(255, 200, 110, 0.18);
+  --crit-track: rgba(255, 110, 120, 0.2);
   --hover: rgba(255, 255, 255, 0.08);
-  --text: #f2f5f9;
-  --ink: #071412;
+  /* What is written on the empty part of a bar, and on the filled one. */
+  --text: #ffffff;
+  --ink: #ffffff;
+  /* The pace mark on each: always the opposite of the words over it, so it can
+     run behind a name without being taken for part of a letter. */
+  --slit: rgba(0, 0, 0, 0.62);
+  --slit-on: rgba(0, 0, 0, 0.62);
   --stripe: rgba(255, 128, 136, 0.42);
   --stripe-2: rgba(255, 128, 136, 0.2);
 }
 /* Windows exposes the taskbar's own light/dark setting as the app theme. */
 @media (prefers-color-scheme: light) {
   :root {
-    --codex-a: #0a7a6f;
-    --codex-b: #0c8a7d;
-    --claude-a: #b9551a;
-    --claude-b: #c9642a;
-    --low-a: #97600f;
-    --low-b: #a46b14;
-    --crit-a: #b82a35;
-    --crit-b: #cc3a45;
-    --lately: #7d66ee;
     --track: rgba(15, 25, 45, 0.14);
     --low-track: rgba(190, 120, 20, 0.24);
     --crit-track: rgba(200, 40, 52, 0.22);
     --hover: rgba(15, 25, 45, 0.06);
     --text: #171b22;
-    --ink: #ffffff;
+    --slit: #ffffff;
+    --slit-on: rgba(0, 0, 0, 0.5);
     --stripe: rgba(200, 40, 52, 0.34);
     --stripe-2: rgba(200, 40, 52, 0.16);
   }
@@ -49,10 +50,12 @@
 .codex {
   --a: var(--codex-a);
   --b: var(--codex-b);
+  --pale: var(--codex-pale);
 }
 .claude {
   --a: var(--claude-a);
   --b: var(--claude-b);
+  --pale: var(--claude-pale);
 }
 /* A tier takes over from the provider's colour, by the same rule as the panel's
    meters and the tray icon. The empty part takes a tint of it as well: on a bar
@@ -61,13 +64,23 @@
 .low {
   --a: var(--low-a);
   --b: var(--low-b);
+  --pale: var(--low-pale);
   --track: var(--low-track);
 }
 .crit,
 .out {
   --a: var(--crit-a);
   --b: var(--crit-b);
+  --pale: var(--crit-pale);
   --track: var(--crit-track);
+}
+
+/* An empty bar is as light as the tint there, so what went is shown in the
+   bar's own colour. */
+@media (prefers-color-scheme: light) {
+  .cell {
+    --gone: var(--b);
+  }
 }
 
 * {
@@ -102,6 +115,9 @@ body {
   border-radius: 6px;
   font-variant-numeric: tabular-nums;
   transition: background 0.15s;
+  /* The bars are nothing but colour, and Windows' high contrast would paint
+     them out and leave the names. */
+  forced-color-adjust: none;
 }
 .w:hover {
   background: var(--hover);
@@ -176,29 +192,36 @@ body {
 .cell.out > .on {
   display: none;
 }
-/* What went lately, along the bottom edge at the end of the level: clear of the
-   name, and leaving the bar its own colour. The floor grows into the bar and
-   not past its end, since these are ~50px wide, where 1% is half a pixel. */
+.cell.out > b {
+  clip-path: none;
+}
+/* What went lately, along the bottom edge at the end of the level and clear of
+   the name. A tint of the bar's own colour: a hue of its own came out as bright
+   as the red it lay on, and the two ran together. The floor grows into the bar
+   and not past its end, since these are ~50px wide, where 1% is half a pixel. */
 .cell > s {
   position: absolute;
-  top: 78%;
+  top: 84%;
   bottom: 0;
   min-width: 2px;
-  background: var(--lately);
+  background: var(--pale);
 }
-/* Where an even pace would be by now: a notch in from each edge, so the name
-   runs between them and never has a line through it. */
+/* On a bar that drains it lies past the end, on the empty part. */
+.cell > s.gone {
+  background: var(--gone, var(--pale));
+}
+/* Where an even pace would be by now: a slit through the bar, behind the name. */
 .cell > i {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: clamp(2px, var(--p), calc(100% - 2px));
   width: 1.5px;
   margin-left: -0.75px;
-  color: var(--text);
-  background: linear-gradient(currentColor 0 22%, transparent 22% 78%, currentColor 78%);
+  background: var(--slit);
 }
 .cell > i.on {
-  color: var(--ink);
+  background: var(--slit-on);
 }
 .cell > b {
   position: absolute;
@@ -213,6 +236,9 @@ body {
   line-height: 1;
   color: var(--text);
   white-space: nowrap;
+  /* Each copy only over its own part of the bar. Left whole, this one shows
+     round the edges of the one on top as a pale outline on every letter. */
+  clip-path: inset(0 0 0 var(--f));
 }
 .cell > b.on {
   color: var(--ink);
@@ -227,20 +253,18 @@ body {
 }
 /* The weekly bar keeps a fixed slice; the session above it takes whatever is
    left, so it is always the dominant one. Quiet until it's the one to worry
-   about. */
+   about. Nothing is written on it, so its marks can be as plain as they like. */
 .cell.wk {
   flex: 0 0 clamp(2px, 7vh, 4px);
   border-radius: 2px;
-  opacity: 0.62;
+  opacity: 0.85;
 }
 .cell.wk.crit,
 .cell.wk.out {
   opacity: 1;
 }
-.cell.wk > i {
-  width: 1px;
-  margin-left: -0.5px;
-  background: currentColor;
+.cell.wk > i:not(.on) {
+  background: var(--text);
 }
 @media (prefers-reduced-motion: reduce) {
   .cell {

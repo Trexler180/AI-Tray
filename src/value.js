@@ -1,12 +1,13 @@
 // What the tokens would have cost at API prices: today, this week and this
-// month, a month of days behind them, and where it went.
+// month, and folded away under them a month of days and where it went.
 //
-// The three totals are also the control. Picking one lights the days it adds up
-// and re-ranks the list underneath, so it is always plain which stretch of time
-// a figure is about. Pure: a provider's usage in, HTML out.
+// The three totals are also the control. Picking one opens the rest, lights the
+// days it adds up and re-ranks the list, so it is always plain which stretch of
+// time a figure is about. Pure: a provider's usage in, HTML out.
 
 import { esc } from "./shared.js";
 import { dayName, dayShort, modelName, shareText, tokens, usd, usdShort } from "./format.js";
+import { openIcon } from "./icons.js";
 
 const SCOPES = [
   { id: "today", label: "Today", days: 1 },
@@ -56,11 +57,15 @@ function dayChart(daily, scope) {
       return `<i class="v-day${i >= lit ? " lit" : ""}" data-tip="${esc(tip)}"><b style="height:${height.toFixed(1)}%"></b></i>`;
     })
     .join("");
-  // The one number that gives the bars a scale, on the bar it belongs to.
+  // The one number that gives the bars a scale, over the bar it belongs to. At
+  // either end it stops short of the card's edge, going by a width its text
+  // can't be over: the biggest day is often today, the last bar there is.
   const at = ((peak + 0.5) / days.length) * 100;
+  const text = usdShort(days[peak].cost);
+  const half = text.length * 3;
   const label =
     days[peak].cost > 0
-      ? `<span class="v-peak" style="left:${at.toFixed(1)}%">${esc(usdShort(days[peak].cost))}</span>`
+      ? `<span class="v-peak" style="left:clamp(${half}px,${at.toFixed(1)}%,100% - ${half}px)">${esc(text)}</span>`
       : "";
   return `<div class="v-days" role="img" aria-label="${esc(
     `Value per day over the last ${days.length} days. Highest was ${usd(days[peak].cost)} on ${dayName(days[peak].date)}.`
@@ -172,33 +177,41 @@ function breakdown(period, by, names) {
   );
 }
 
-// `names` maps an account id to the label it goes by. Accounts are only offered
-// as a split when there is more than one to split between.
-export function valueCard({ usage, tone, scope = "today", by = "projects", names = {} }) {
-  const at = SCOPES.find((s) => s.id === scope) || SCOPES[0];
+// The days and the breakdown, for one period. Accounts are only offered as a
+// split when there is more than one to split between.
+function details(usage, at, by, names) {
   const split = (usage.month?.accounts || []).length > 1;
   const kinds = Object.keys(BREAKDOWNS).filter((k) => k !== "accounts" || split);
   const chosen = kinds.includes(by) ? by : kinds[0];
-  const period = usage[at.id] || {};
-  const tiles = SCOPES.map(({ id, label }) => {
-    const p = usage[id] || {};
-    const on = id === at.id;
-    return `<button type="button" role="radio" aria-checked="${on}" class="v-tile${on ? " on" : ""}" data-value-scope="${id}">
-      <span>${label}</span><b>${esc(usdShort(p.cost))}</b><small>${esc(tokens(p.tokens))} tokens</small></button>`;
-  }).join("");
-  return `<section class="card value ${tone}">
-    <div class="card-hd"><h2>API value</h2>
-      <span class="info" tabindex="0" role="img" aria-label="${esc(explain(usage.estimate))}"
-        data-tip="${esc(explain(usage.estimate))}">i</span>
-      ${estimateBadge(usage.estimate)}</div>
-    <div class="v-tiles" role="radiogroup" aria-label="Period">${tiles}</div>
-    ${dayChart(usage.daily, at)}
+  return `<div class="v-more">${dayChart(usage.daily, at)}
     <div class="segs small" role="tablist" aria-label="Break down by">${kinds
       .map(
         (k) =>
           `<button type="button" role="tab" aria-selected="${k === chosen}" class="${k === chosen ? "on" : ""}" data-value-by="${k}">${BREAKDOWNS[k].label}</button>`
       )
       .join("")}</div>
-    <div class="v-rows">${breakdown(period, chosen, names)}</div>
+    <div class="v-rows">${breakdown(usage[at.id] || {}, chosen, names)}</div></div>`;
+}
+
+// `names` maps an account id to the label it goes by.
+export function valueCard({ usage, tone, scope = "today", by = "projects", open = false, names = {} }) {
+  const at = SCOPES.find((s) => s.id === scope) || SCOPES[0];
+  const tiles = SCOPES.map(({ id, label }) => {
+    const { cost, tokens: used } = usage[id] || {};
+    const on = open && id === at.id;
+    const tip = `${tokens(used)} tokens${open ? "" : "\nClick to see where they went"}`;
+    return `<button type="button" class="v-tile${on ? " on" : ""}" aria-pressed="${on}" data-value-scope="${id}" data-tip="${esc(tip)}">
+      <span>${label}</span><b>${esc(usdShort(cost))}</b></button>`;
+  }).join("");
+  const fold = open ? "Show less" : "Show the days and where it went";
+  return `<section class="card value ${tone}">
+    <div class="card-hd"><h2>API value</h2>
+      <span class="info" tabindex="0" role="img" aria-label="${esc(explain(usage.estimate))}"
+        data-tip="${esc(explain(usage.estimate))}">i</span>
+      ${estimateBadge(usage.estimate)}
+      <span class="v-sum">${open ? `${esc(tokens(usage[at.id]?.tokens))} tokens` : ""}</span>
+      <button type="button" class="ib small v-fold" data-value-open aria-expanded="${open}" aria-label="${fold}" data-tip="${fold}">${openIcon(13)}</button></div>
+    <div class="v-tiles" role="group" aria-label="Period">${tiles}</div>
+    ${open ? details(usage, at, by, names) : ""}
   </section>`;
 }

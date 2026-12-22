@@ -5,7 +5,7 @@
 // `data-` attribute on the thing pressed.
 
 import { byUrgency, codexReserve, esc, meterTier, runsOutAt, tightestLimit } from "./shared.js";
-import { aboutText, atText, clockTime, fmtDate, gapText, untilText, usd, whenShort } from "./format.js";
+import { aboutText, atText, clockTime, DAY, fmtDate, gapText, untilText, usd, whenShort } from "./format.js";
 import {
   alertIcon,
   backIcon,
@@ -152,12 +152,12 @@ function strip(limits) {
       : out !== null
         ? [`runs out by ${aboutText(out)}`, `${gapText(resets - out)} before it resets`]
         : [tier === "crit" ? "is almost out" : "is low", resets === null ? left : `${left}, resets ${atText(resets)}`];
-  const room = roomElsewhere(limits, top.account);
+  const more = [detail, roomElsewhere(limits, top.account)].filter(Boolean);
   const reset = resetKeyFor(top);
   return `<div class="strip ${tier === "low" ? "warn" : "bad"}" role="status">
     <span class="strip-ic">${alertIcon(16)}</span>
-    <div><b>${esc(`${whoOf(top)} ${limitName(top)} ${says}`)}</b>
-      <span>${[detail, room].filter(Boolean).map((s) => `<i>${esc(s)}</i>`).join("")}</span></div>
+    <b>${esc(`${whoOf(top)} ${limitName(top)} ${says}`)}</b>
+    ${more.length ? `<span class="strip-more">${more.map((s) => `<i>${esc(s)}</i>`).join("")}</span>` : ""}
     ${reset ? `<button type="button" class="btn ${top.provider}" data-use-reset-go="${esc(reset)}">Use a reset</button>` : ""}
   </div>`;
 }
@@ -343,71 +343,83 @@ export function overview() {
 }
 
 // ---------- resets ----------
-// Within a day of lapsing, which turns a reset amber.
-const expiresSoon = (unix) => typeof unix === "number" && unix * 1000 - Date.now() <= 86400000;
-
-// Spending one can't be undone, so the button turns into a question first.
-function resetRow(key, tone, title, detail, soon) {
-  const { usingReset, confirmingReset } = state;
-  const action =
-    usingReset === key
-      ? `<button type="button" class="btn ${tone}" disabled>Using…</button>`
-      : confirmingReset === key
-        ? `<span class="confirm"><span>Use it now?</span>
-            <button type="button" class="ib boxed ok" data-reset-confirm="${esc(key)}" aria-label="Use it" data-tip="Use it">${checkIcon(13)}</button>
-            <button type="button" class="ib boxed" data-reset-cancel aria-label="Keep it" data-tip="Keep it">${closeIcon(13)}</button></span>`
-        : `<button type="button" class="btn ${tone}" data-reset-use="${esc(key)}"${usingReset ? " disabled" : ""}>Use reset</button>`;
-  return `<div class="reset${soon ? " soon" : ""}" data-key="${esc(key)}">
-    <span class="mark ${tone}">${resetIcon(14)}</span>
-    <span class="lab">${esc(title)}${detail ? `<small>${esc(detail)}</small>` : ""}</span>${action}</div>`;
+// A banked reset is there for months and wanted once, so it is a pill on the
+// line above the limits it refills. Spending one can't be undone, so pressing
+// it only brings up the question, in the row under it.
+//
+// `each` is when every reset banked lapses, the one `key` would spend in front.
+function resetPill({ key, tone, each }) {
+  const many = each.length > 1;
+  const count = `${each.length} reset${many ? "s" : ""}`;
+  const ends = each.filter(Boolean).sort((a, b) => a - b);
+  const left = ends.length ? ends[0] * 1000 - Date.now() : Infinity;
+  const dates = ends.map(fmtDate);
+  const tip = [`${count} banked`, "Refills these limits at once"];
+  if (!many && ends.length) tip.push(`Use by ${dates[0]}`);
+  else if (ends.length) tip.push(ends.length === 1 ? `The first lapses ${dates[0]}` : `They lapse ${dates.join(", ")}`);
+  const asking = state.confirmingReset === key || state.usingReset === key;
+  // The time only once there is little enough of it to matter, and in amber for
+  // the last day. Of several, only the first is running out of it.
+  const time = left > 0 && left <= 7 * DAY ? untilText(ends[0]) : "";
+  const when = !time ? "" : many ? ` · first ends in ${time.split(" ")[0]}` : ` · ${time} left`;
+  return `<button type="button" class="pill link ${tone}${left <= DAY ? " warn" : ""}" data-reset-use="${esc(key)}" aria-expanded="${asking}"${
+    state.usingReset ? " disabled" : ""
+  } data-tip="${esc(tip.join("\n"))}">${resetIcon(11)} ${count}${when}</button>`;
 }
 
-function codexResetList(cx) {
+function resetQuestion({ key, tone, each }) {
+  const using = state.usingReset === key;
+  if (!using && state.confirmingReset !== key) return "";
+  return `<div class="ask" data-key="ask">
+    <span class="lab">Use a reset now?<small>Refills these limits at once.${
+      each[0] ? ` Unused, it lapses ${esc(fmtDate(each[0]))}.` : ""
+    }</small></span>
+    ${
+      using
+        ? `<button type="button" class="btn ${tone}" disabled>Using…</button>`
+        : `<button type="button" class="btn quiet" data-reset-cancel>Keep it</button>
+          <button type="button" class="btn ${tone}" data-reset-confirm="${esc(key)}">Use it</button>`
+    }</div>`;
+}
+
+function codexReset(cx) {
   const credits = codexResets(cx);
-  const failed = state.errors.codexReset
-    ? banner(`Couldn't use that reset. ${esc(state.errors.codexReset)}`)
-    : "";
-  // Nothing banked is the ordinary state, not news.
-  if (!credits.length && !failed) return "";
-  return `<section class="card resets"><div class="card-hd"><h2>Resets</h2></div>${failed}${credits
-    .map((c) =>
-      resetRow(
-        `codex:${c.id}`,
-        "codex",
-        c.title || "Free rate-limit reset",
-        c.expires_at
-          ? `Use by ${fmtDate(c.expires_at)}, ${untilText(c.expires_at)} left`
-          : c.granted_at
-            ? `Granted ${fmtDate(c.granted_at)}`
-            : "",
-        expiresSoon(c.expires_at)
-      )
-    )
-    .join("")}</section>`;
+  if (!credits.length) return null;
+  // The tray menu may have asked about another than the first.
+  const asked = credits.find((c) => [state.confirmingReset, state.usingReset].includes(`codex:${c.id}`));
+  const order = asked ? [asked, ...credits.filter((c) => c !== asked)] : credits;
+  return { key: `codex:${order[0].id}`, tone: "codex", each: order.map((c) => c.expires_at) };
 }
 
-function claudeResetBlock(a) {
-  const notice = state.claudeResetNotice?.account === a.id ? state.claudeResetNotice : null;
-  const said = notice
-    ? notice.error
-      ? banner(`Couldn't use that reset. ${esc(notice.text)}`)
-      : `<p class="note ok">${esc(notice.text)}</p>`
-    : "";
+function claudeReset(a) {
   const count = claudeResetCount(a);
-  if (!count) return said;
-  const r = a.resets;
-  return (
-    said +
-    resetRow(
-      `claude:${a.id}`,
-      "claude",
-      `${count} reset${count === 1 ? "" : "s"} banked`,
-      r.next_expires_at
-        ? `Use by ${fmtDate(r.next_expires_at)}, ${untilText(r.next_expires_at)} left`
-        : "Refills this account's limits at once",
-      expiresSoon(r.next_expires_at)
-    )
-  );
+  // Only the next one's end is ever reported.
+  return count
+    ? { key: `claude:${a.id}`, tone: "claude", each: [a.resets.next_expires_at, ...Array(count - 1).fill(null)] }
+    : null;
+}
+
+// How the last one went, where it was asked for.
+const codexResetSaid = () =>
+  state.errors.codexReset ? banner(`Couldn't use that reset. ${esc(state.errors.codexReset)}`) : "";
+
+function claudeResetSaid(a) {
+  const notice = state.claudeResetNotice?.account === a.id ? state.claudeResetNotice : null;
+  if (!notice) return "";
+  return notice.error
+    ? banner(`Couldn't use that reset. ${esc(notice.text)}`)
+    : `<p class="note ok">${esc(notice.text)}</p>`;
+}
+
+// The top of a card of limits: whose they are, where there is more than one
+// account to tell apart, and what is banked against them. With neither to say
+// there is no line at all.
+function limitsHead({ name = "", tagged = "", reset = null, said = "" }) {
+  const line =
+    name || reset
+      ? `<div class="card-hd">${name || "<h2>Limits</h2>"}${tagged}${reset ? resetPill(reset) : ""}</div>`
+      : "";
+  return line + (reset ? resetQuestion(reset) : "") + said;
 }
 
 // ---------- provider tabs ----------
@@ -427,7 +439,7 @@ export function codexScreen() {
     body: [
       staleBanner(),
       cx.live ? "" : banner("Live numbers unavailable. These are the last ones from the session logs.", "warn"),
-      `<section class="card">${windowMeters(main, "codex", (w) => w.label)}${
+      `<section class="card">${limitsHead({ reset: codexReset(cx), said: codexResetSaid() })}${windowMeters(main, "codex", (w) => w.label)}${
         spare.length
           ? `${windowMeters(spare, "codex", (w) => w.label)}<p class="note">${esc(reserveStatus(reserve))}</p>`
           : ""
@@ -436,8 +448,7 @@ export function codexScreen() {
           ? `<button type="button" class="line" data-credits><span>Credits</span><b>${esc(cx.credits.toFixed(2))}</b>${nextIcon(11)}</button>`
           : ""
       }</section>`,
-      codexResetList(cx),
-      valueCard({ usage: cx, tone: "codex", scope: prefs.valueScope, by: prefs.valueBy }),
+      valueCard({ usage: cx, tone: "codex", scope: prefs.valueScope, by: prefs.valueBy, open: prefs.valueOpen }),
     ].join(""),
   };
 }
@@ -455,13 +466,14 @@ export function claudeScreen() {
   const blocks = accounts
     .map(
       (a) => `<section class="card" data-key="${esc(a.id)}">
-      ${
-        multi
-          ? `<div class="card-hd">${providerMark("claude")}<h2>${esc(a.label)}</h2>${tags(a.health, a.active && pill("default"))}</div>`
-          : ""
-      }${
+      ${limitsHead({
+        name: multi ? `${providerMark("claude")}<h2>${esc(a.label)}</h2>` : "",
+        tagged: multi ? tags(a.health, a.active && pill("default")) : "",
+        reset: claudeReset(a),
+        said: claudeResetSaid(a),
+      })}${
         a.live
-          ? windowMeters(claudeWindows(a), "claude", (w) => w.label) + credits(a, "Credits", true) + claudeResetBlock(a)
+          ? windowMeters(claudeWindows(a), "claude", (w) => w.label) + credits(a, "Credits", true)
           : `<p class="note">${NOT_LIVE}</p>`
       }</section>`
     )
@@ -471,7 +483,7 @@ export function claudeScreen() {
     body: [
       staleBanner(),
       blocks || banner("Live numbers unavailable: the sign-in has expired, or this machine is offline. Open Claude Code to refresh it.", "warn"),
-      valueCard({ usage: cl, tone: "claude", scope: prefs.valueScope, by: prefs.valueBy, names }),
+      valueCard({ usage: cl, tone: "claude", scope: prefs.valueScope, by: prefs.valueBy, open: prefs.valueOpen, names }),
     ].join(""),
   };
 }

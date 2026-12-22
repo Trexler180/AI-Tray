@@ -52,9 +52,10 @@
   /* The clock's mark, and the outline that keeps it clear of any fill. */
   --pace: #ffffff;
   --halo: rgba(10, 13, 18, 0.85);
-  /* The one saturated hue no meter is made of, so the recent band reads against
-     teal, orange, amber and red alike. */
-  --lately: #9d86ff;
+  /* What the recent band's tint is mixed with: towards light on the dark theme
+     and towards dark on the light one. A hue of its own was no darker or
+     lighter than the red under it, and the two swam. */
+  --fresh: #ffffff 50%;
   --glow: 0.26;
   --sheen: rgba(255, 255, 255, 0.5);
 
@@ -109,7 +110,7 @@
 
     --pace: #11151c;
     --halo: rgba(255, 255, 255, 0.92);
-    --lately: #6d54e6;
+    --fresh: #000000 40%;
     --glow: 0.2;
     --sheen: rgba(255, 255, 255, 0.7);
 
@@ -310,9 +311,22 @@ h1 {
   flex: 1;
   min-height: 0;
   overflow: hidden auto;
-  padding: 2px 14px 14px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--well-2) transparent;
+  /* The scroll bar has the last of the margin to itself, so the cards sit in the
+     middle whether it is there or not. */
+  scrollbar-gutter: stable;
+  padding: 2px 6px 14px 14px;
+}
+.content::-webkit-scrollbar {
+  width: 8px;
+}
+.content::-webkit-scrollbar-thumb {
+  border: solid transparent;
+  border-width: 0 3px 0 0;
+  border-radius: 4px;
+  background: var(--line-2) padding-box;
+}
+.content::-webkit-scrollbar-thumb:hover {
+  background-color: var(--faint);
 }
 #screen > * + *,
 .stack > * + * {
@@ -389,8 +403,20 @@ h2 {
 .pill.link {
   transition: background 0.12s;
 }
-.pill.link:hover {
+.pill.link:hover:not(:disabled),
+.pill.link[aria-expanded="true"] {
   background: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+.pill.link.warn {
+  --ink: var(--warn);
+}
+.pill.link:disabled {
+  opacity: 0.55;
+}
+.card-hd > .pill.link {
+  height: 20px;
+  margin-left: auto;
+  border-radius: 10px;
 }
 
 /* The pills beside a name, on one line: what doesn't fit wraps onto a second
@@ -690,7 +716,16 @@ button.m-top:hover {
   bottom: 0;
   /* An hour barely moves most windows, and a fraction of a pixel is nothing. */
   min-width: 3px;
-  background: var(--lately);
+}
+/* A tint of the bar's own colour. On a bar that fills up it is the newest part
+   of it; on one that drains it is what has just gone from its end, fading. */
+.m-lately,
+.key.lately {
+  background: color-mix(in oklab, var(--b), var(--fresh));
+}
+.drains .m-lately,
+.drains .key.lately {
+  background: color-mix(in srgb, var(--b) 45%, transparent);
 }
 /* Where the clock has got to, in the direction the bar runs, so the two can be
    compared at a glance: whichever is further along is going faster. */
@@ -892,11 +927,14 @@ button.m-top:hover {
   color: var(--muted);
 }
 
-/* ---------- the one to worry about ---------- */
+/* ---------- the one to worry about ----------
+   The headline has the full width. The rest shares the lines under it with the
+   button, and wraps beside it: names can be long. */
 .strip {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
+  gap: 3px 10px;
   padding: 9px 10px 9px 11px;
   border: 1px solid var(--bad-line);
   border-radius: 10px;
@@ -909,32 +947,42 @@ button.m-top:hover {
   color: var(--warn);
 }
 .strip-ic {
-  flex: none;
+  grid-row: 1 / span 2;
   display: grid;
 }
-.strip > div {
-  flex: 1;
-  min-width: 0;
-}
 .strip b {
-  display: block;
+  grid-column: 2 / -1;
   font-size: 12.5px;
   line-height: 1.3;
   color: var(--text);
   text-wrap: pretty;
+  overflow-wrap: anywhere;
 }
-.strip span span,
-.strip div > span {
-  display: block;
-  margin-top: 1px;
+/* Every note has its dot in front, in a margin that is cut off: the dot shows
+   between two notes on a line and not where a line starts. */
+.strip-more {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  margin-left: -13px;
+  clip-path: inset(0 0 0 13px);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
-.strip i + i::before {
-  content: " · ";
+.strip-more i {
+  position: relative;
+  max-width: 100%;
+  padding-left: 13px;
+  overflow-wrap: anywhere;
 }
-.strip i {
-  white-space: nowrap;
+.strip-more i::before {
+  content: "·";
+  position: absolute;
+  left: 5px;
+}
+.strip .btn {
+  grid-column: 3;
+  margin-top: 1px;
 }
 
 /* ---------- one row per account ---------- */
@@ -1061,44 +1109,28 @@ button.m-top:hover {
   color: var(--ok);
 }
 
-/* ---------- resets ---------- */
-.reset {
+/* ---------- using a reset ---------- */
+.ask {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 1px;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 8px 8px 9px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  animation: rise 0.18s ease-out;
 }
-.reset + .reset {
-  margin-top: 9px;
-  padding-top: 9px;
-  border-top: 1px solid var(--line);
-}
-.m + .reset,
-.note + .reset {
-  margin-top: 10px;
-}
-.reset .lab {
+.ask .lab {
+  margin-right: 6px;
   font-weight: 600;
 }
-.reset .lab small {
+.ask .lab small {
   font-weight: 400;
-}
-.reset.soon .lab small {
-  color: var(--warn);
-}
-.confirm {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-weight: 600;
   color: var(--muted);
 }
-.confirm > span {
-  margin-right: 3px;
-}
-.resets .banner {
-  margin-bottom: 8px;
+.card-hd ~ .banner,
+.card-hd ~ .note.ok {
+  margin: 0 0 8px;
 }
 
 /* A plain fact, or a way through to more of them. */
@@ -1146,7 +1178,7 @@ button.line:hover {
   gap: 6px;
 }
 .v-tile {
-  padding: 6px 9px 7px;
+  padding: 5px 9px 6px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: var(--well);
@@ -1159,8 +1191,7 @@ button.line:hover {
   border-color: color-mix(in srgb, var(--ink) 55%, transparent);
   background: color-mix(in srgb, var(--b) 11%, transparent);
 }
-.v-tile span,
-.v-tile small {
+.v-tile span {
   display: block;
   font-size: 11px;
   color: var(--muted);
@@ -1171,14 +1202,30 @@ button.line:hover {
   line-height: 1.3;
   font-variant-numeric: tabular-nums;
 }
-.v-tile small {
+.v-sum {
+  margin-left: auto;
+  font-size: 11px;
   color: var(--faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.v-fold {
+  margin-right: -3px;
+}
+.v-fold svg {
+  transition: transform 0.15s;
+}
+.v-fold[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.v-more {
+  animation: rise 0.18s ease-out;
 }
 .v-days {
   position: relative;
   display: flex;
   height: 46px;
-  margin-top: 24px;
+  margin-top: 23px;
   border-bottom: 1px solid var(--line-2);
 }
 /* The whole column answers to the pointer, not just the bar in it. */
@@ -1491,11 +1538,11 @@ h3 {
   height: 9px;
   background: var(--pace);
 }
-.key.lately {
-  background: var(--lately);
-}
+.key.lately,
 .key.ahead {
   --b: var(--codex-b);
+}
+.key.ahead {
   background: repeating-linear-gradient(115deg, var(--b) 0 2px, transparent 2px 5px);
 }
 
@@ -1782,7 +1829,7 @@ h3 {
 }
 
 .wide .content {
-  padding: 4px 18px 16px;
+  padding: 4px 10px 16px 18px;
 }
 .wide .head {
   min-height: 52px;
@@ -2001,6 +2048,10 @@ h3 {
   }
   .m-glow {
     display: none;
+  }
+  .content::-webkit-scrollbar-thumb {
+    background-color: ButtonText;
+    forced-color-adjust: none;
   }
   .m-pace,
   .tl-pace,

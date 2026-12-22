@@ -85,18 +85,28 @@ export function widgetCells(usage, visibility) {
 }
 
 // ---------- names ----------
-// The longest form of a name that fits: the whole of it, then without the
-// provider (labels come from folder names, where that is the part that says
-// least), then its first word, then an initial. Never a fragment, since a name
-// cut off mid-word looks like a bug.
-export function nameFor(label, fits) {
+// The longest form of a name that fits: the whole of it, then the words that
+// tell it from the `others` on the bar, then the first of those, then an
+// initial. Never a fragment, since a name cut off mid-word looks like a bug.
+//
+// Two accounts on one plan are "Pro · .claude" and "Pro · .claude-work" until
+// they are renamed, and by first word alone they would both be "Pro". The
+// provider goes too when there is anything else: it is what a folder's name
+// says least with.
+const wordsOf = (label) => label.split(/[\s\-_/\\.·]+/).filter(Boolean);
+const isProvider = (word) => /^(claude|codex)$/i.test(word);
+
+export function nameFor(label, fits, others = []) {
   const name = label.trim();
   if (fits(name)) return name;
-  const words = name.split(/[\s\-_/\\.]+/).filter(Boolean);
-  const own = words.length > 1 && /^(claude|codex)$/i.test(words[0]) ? words.slice(1) : words;
+  const shared = new Set(others.flatMap(wordsOf).map((word) => word.toLowerCase()));
+  const words = wordsOf(name);
+  const telling = words.filter((word) => !shared.has(word.toLowerCase()));
+  const kept = telling.length ? telling : words;
+  const own = kept.every(isProvider) ? kept : kept.filter((word) => !isProvider(word));
   for (const candidate of [own.join(" "), own[0]])
     if (candidate && fits(candidate)) return candidate;
-  return ((own[0] || name)[0] || "?").toUpperCase();
+  return ([...(own[0] || name)][0] || "?").toUpperCase();
 }
 
 // ---------- one bar ----------
@@ -116,9 +126,10 @@ function bar(g, tone, { cls = "", text = "", wide = false, pace, recent = 0, fil
   const level = fillsUp ? spent : 100 - spent;
   const elapsed = pace ? elapsedPercent(g, now) : null;
   const at = fillsUp ? elapsed : 100 - elapsed;
-  // The mark takes the ink of whatever it sits on, as the name does.
+  // Its tone goes by what it sits on, as the name's does. A window that has only
+  // just opened has no pace yet, and the mark would be a nick in the bar's end.
   const mark =
-    elapsed === null ? "" : `<i class="${at < level ? "on" : ""}" style="left:${pc(at)}"></i>`;
+    elapsed === null || elapsed < 1 ? "" : `<i class="${at < level ? "on" : ""}" style="--p:${pc(at)}"></i>`;
   // Never more than the bar itself shows: a window that rolled over mid-reach
   // spent some of that on the one before it. It hangs off the level's end, on
   // the side the allowance went from.
@@ -126,10 +137,9 @@ function bar(g, tone, { cls = "", text = "", wide = false, pace, recent = 0, fil
   const band =
     lately < RECENT_MIN
       ? ""
-      : `<s style="${fillsUp ? "right" : "left"}:${pc(100 - spent)};width:${pc(lately)}"></s>`;
-  // The name twice, each copy in the ink that reads on what is behind it, and
-  // the second one cut to the filled part. One ink with a glow round it was
-  // legible on neither.
+      : `<s style="${fillsUp ? "right" : "left"}:${pc(100 - spent)};width:${pc(lately)}"${fillsUp ? "" : ` class="gone"`}></s>`;
+  // The name twice, each copy in the ink that reads on what is behind it and cut
+  // to that part of the bar. One ink with a glow round it was legible on neither.
   const label = text ? `<b>${text}</b><b class="on" aria-hidden="true">${text}</b>` : "";
   return `<span class="cell ${tone} ${tier} ${cls}${wide ? " wide" : ""}" style="--f:${pc(level)}"><u></u>${band}${mark}${label}</span>`;
 }
@@ -139,7 +149,11 @@ function bar(g, tone, { cls = "", text = "", wide = false, pace, recent = 0, fil
 // the band is off.
 export function widgetMarkup(list, { opts = {}, burns = null, fillsUp = true, fits, now = Date.now() }) {
   const rows = widgetRows(list, opts.account_rows);
-  const named = rows.map((row) => row.map((a) => nameFor(a.label, (s) => fits(s, row.length))));
+  const named = rows.map((row) =>
+    row.map((a) =>
+      nameFor(a.label, (s) => fits(s, row.length), list.filter((other) => other !== a).map((other) => other.label))
+    )
+  );
   // Figures go beside the names once every cell has room for both. All or none:
   // a number on one bar and not on its neighbour reads as one of them missing.
   const figures =

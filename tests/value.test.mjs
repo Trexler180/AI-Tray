@@ -1,7 +1,7 @@
-// The API value card: three totals that double as the period control, a month
-// of days, and where it went. The figures come added up from Rust (value.rs), so
-// what matters here is that the card points at the right ones and never hides
-// a part of them.
+// The API value card: three totals that double as the period control, and folded
+// away under them a month of days and where it went. The figures come added up
+// from Rust (value.rs), so what matters here is that the card points at the
+// right ones and never hides a part of them.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -31,19 +31,39 @@ const usage = (over = {}) => ({
   ...over,
 });
 const card = (options = {}) => {
-  const html = valueCard({ usage: usage(), tone: "codex", ...options });
+  const html = valueCard({ usage: usage(), tone: "codex", open: true, ...options });
   wellFormed(html);
   return html;
 };
 const all = (html, pattern) => [...html.matchAll(pattern)].map((m) => m[1]);
 const names = (html) => all(html, /class="v-name">([^<]*)</g);
 const costs = (html) => all(html, /class="v-cost">([^<]*)</g);
+const totals = (html) => all(html, /<b>(\$[^<]*)<\/b><\/button>/g);
 
 test("the three totals are the control, and the chosen one is said to be", () => {
   const html = card({ scope: "week" });
-  assert.deepEqual(all(html, /<b>(\$[^<]*)<\/b><small>/g), ["$10.00", "$100.00", "$1,284"]);
-  assert.match(html, /aria-checked="true" class="v-tile on" data-value-scope="week"/);
-  assert.equal(all(html, /aria-checked="(true)"/g).length, 1);
+  assert.deepEqual(totals(html), ["$10.00", "$100.00", "$1,284"]);
+  assert.match(html, /class="v-tile on" aria-pressed="true" data-value-scope="week"/);
+  assert.equal(all(html, /aria-pressed="(true)"/g).length, 1);
+  assert.match(html, /class="v-sum">100\.0M tokens</);
+});
+
+test("shut, it is the totals and nothing under them", () => {
+  const html = card({ scope: "week", open: false });
+  assert.deepEqual(totals(html), ["$10.00", "$100.00", "$1,284"]);
+  assert.match(html, /data-value-open aria-expanded="false"/);
+  assert.doesNotMatch(html, /v-days|v-rows|data-value-by|aria-pressed="true"/);
+  // The tokens behind each are still there to be found.
+  assert.deepEqual(all(html, /data-tip="([\d.]+[KMB] tokens)/g), ["10.0M tokens", "100.0M tokens", "1.28B tokens"]);
+});
+
+test("the biggest day's figure stays inside the card, at either end", () => {
+  const peakAt = (day) => {
+    const daily = usage().daily.map((d, i) => ({ ...d, cost: i === day ? 123.45 : 1 }));
+    return card({ usage: usage({ daily }) }).match(/class="v-peak" style="left:([^"]*)">([^<]*)</).slice(1);
+  };
+  assert.deepEqual(peakAt(29), ["clamp(21px,98.3%,100% - 21px)", "$123.45"]);
+  assert.deepEqual(peakAt(0), ["clamp(21px,1.7%,100% - 21px)", "$123.45"]);
 });
 
 test("a period lights the days it adds up", () => {

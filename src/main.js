@@ -345,11 +345,16 @@ const CLAUDE_RESET_OUTCOMES = {
   alreadyRedeemed: "That one had already been used.",
 };
 
+// Starts on the answer that changes nothing. A held Enter repeats, and would
+// otherwise run on through the question and spend the reset.
 function askUseReset(key) {
   state.confirmingReset = key;
   state.claudeResetNotice = null;
   delete state.errors.codexReset;
   render();
+  const keep = field("reset-cancel");
+  keep?.scrollIntoView({ block: "nearest" });
+  keep?.focus();
 }
 
 // Takes a reset to the question that spends it, on its own tab. The tray menu
@@ -357,9 +362,6 @@ function askUseReset(key) {
 function goUseReset(key) {
   switchTab(key.startsWith("claude:") ? "claude" : "codex");
   askUseReset(key);
-  const yes = screenEl.querySelector(`[data-reset-confirm="${CSS.escape(key)}"]`);
-  yes?.scrollIntoView({ block: "center" });
-  yes?.focus();
 }
 
 async function claimClaudeReset(account) {
@@ -478,19 +480,26 @@ const PRESS = {
   creditsBack: () => closeCredits(),
   wide: (on) => setWide(on === "1"),
   windowRange: (range) => choose("windowRange", range),
-  valueScope: (scope) => choose("valueScope", scope),
+  valueOpen: () => showValue(!prefs.valueOpen),
+  valueScope(scope) {
+    setPref("valueScope", scope);
+    return showValue(true);
+  },
   valueBy: (by) => choose("valueBy", by),
   openUrl: (url) => invoke("plugin:opener|open_url", { url }).catch(() => {}),
 
   useResetGo: goUseReset,
-  resetUse: (key) => {
+  resetUse(key) {
+    if (state.confirmingReset === key) return PRESS.resetCancel();
     askUseReset(key);
-    field("reset-confirm")?.focus();
   },
   resetConfirm: confirmUseReset,
   resetCancel() {
+    const key = state.confirmingReset;
     state.confirmingReset = null;
     render();
+    // Back to the pill it was asked from.
+    screenEl.querySelector(`[data-reset-use="${CSS.escape(key)}"]`)?.focus();
   },
 
   async welcome(what) {
@@ -662,6 +671,14 @@ const TYPED = {
 function choose(name, value) {
   setPref(name, value);
   render();
+}
+
+// It is the last thing on its tab, so what opens is below the fold until the
+// window has grown to fit.
+async function showValue(open) {
+  choose("valueOpen", open);
+  await fitWindow();
+  if (open) screenEl.querySelector(".value")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 function closeCredits() {

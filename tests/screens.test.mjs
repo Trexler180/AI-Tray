@@ -78,7 +78,7 @@ function check({ head, body }, where) {
   }
 }
 
-const SCENES = ["busy", "calm", "out", "spent", "many", "offline", "empty", "first-run", "failing"];
+const SCENES = ["busy", "calm", "out", "spent", "many", "twins", "offline", "empty", "first-run", "failing"];
 const SWITCHES = ["meterFillsUp", "meterMotion", "showBurnRate", "showBurnProjection", "showRecentBurn"];
 const SECTIONS = ["alerts", "display", "widget", "accounts", "advanced"];
 
@@ -91,6 +91,10 @@ for (const scene of SCENES)
       const where = (screen) => `${scene}, switches ${on ? "on" : "off"}, ${screen}`;
       check(overview(), where("overview"));
       check(creditsScreen(), where("credits"));
+      prefs.valueOpen = false;
+      check(codexScreen(), where("codex, value shut"));
+      check(claudeScreen(), where("claude, value shut"));
+      prefs.valueOpen = true;
       for (const by of ["projects", "models", "accounts", "tokens"])
         for (const scope of ["today", "week", "month"]) {
           Object.assign(prefs, { valueBy: by, valueScope: scope });
@@ -138,7 +142,7 @@ test("questions, edits and failures are drawn where they belong", async () => {
   check(claudeScreen(), "confirming a reset");
   // Each is a separate spend, so while one is going through the rest are shut.
   Object.assign(state, { confirmingReset: null, usingReset: `claude:${account.id}` });
-  assert.match(codexScreen().body, /data-reset-use="[^"]*" disabled/);
+  assert.match(codexScreen().body, /data-reset-use="[^"]*"[^>]* disabled/);
   check(claudeScreen(), "using a reset");
   Object.assign(state, { usingReset: null, claudeResetNotice: { account: account.id, text: "<b>no</b>", error: true } });
   assert.match(claudeScreen().body, /&lt;b&gt;no/);
@@ -165,6 +169,33 @@ test("questions, edits and failures are drawn where they belong", async () => {
     state.updates.status = { kind, version: "1.2.3", message: "It didn't work.", downloaded: 5, total: 10, percent: 50 };
     check(settingsScreen(), `updater: ${kind}`);
   }
+});
+
+test("the reset that lapses first is the one offered, unless another was asked for", async () => {
+  await load("out");
+  prefs.valueOpen = false;
+  const day = 86400;
+  const now = Math.floor(Date.now() / 1000);
+  state.data.codex.resets.credits = [
+    { id: "late", status: "available", expires_at: now + 20 * day },
+    { id: "spent", status: "redeemed", expires_at: now + day },
+    { id: "whenever", status: "available", expires_at: null },
+    { id: "soon", status: "available", expires_at: now + 3 * day },
+  ];
+  const pill = () => codexScreen().body.match(/data-reset-use="([^"]*)" aria-expanded="(\w+)"[\s\S]*?<\/svg>([^<]*)</).slice(1);
+  assert.deepEqual(pill(), ["codex:soon", "false", " 3 resets · first ends in 2d"]);
+  assert.doesNotMatch(codexScreen().body, /class="ask"/);
+  // As the tray menu does, which goes by the provider's own order.
+  state.confirmingReset = "codex:late";
+  assert.deepEqual(pill(), ["codex:late", "true", " 3 resets · first ends in 2d"]);
+  assert.match(codexScreen().body, /data-reset-confirm="codex:late"/);
+  state.confirmingReset = null;
+  // On its own, all of the time left is its own.
+  state.data.codex.resets.credits.splice(0, 3);
+  assert.deepEqual(pill(), ["codex:soon", "false", " 1 reset · 2d 23h left"]);
+  // Nothing banked is the ordinary state, and not worth a line.
+  state.data.codex.resets.credits = [];
+  assert.doesNotMatch(codexScreen().body, /Limits<\/h2>|data-reset-use/);
 });
 
 test("before the first numbers, and without them", () => {

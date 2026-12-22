@@ -14,6 +14,7 @@
 //   out        Codex used up and drawing on its reserve
 //   spent      every session used up
 //   many       five accounts, which switches on the compact Overview
+//   twins      two accounts on one plan, under the long names they get by default
 //   offline    live endpoints unreachable: old numbers, and one account with none
 //   empty      neither CLI installed
 //   first-run  the setup card, with everything off
@@ -120,6 +121,29 @@
         { label: "Research", dir: ".claude-lab", session: [5, 4 * HOUR + 44 * MIN], weekly: [8, 6 * DAY + 3 * HOUR] },
       ],
     },
+    twins: {
+      // The biggest day of the month so far.
+      today: 3.4,
+      codex: { plan: "plus", session: [0, 5 * HOUR], weekly: [84, 3 * DAY + 5 * HOUR] },
+      claude: [
+        {
+          label: "Pro · .claude",
+          session: [72, 2 * HOUR + 40 * MIN],
+          weekly: [79, 1 * DAY + 20 * HOUR],
+          resets: 1,
+          lapses: 3 * DAY + 4 * HOUR,
+        },
+        // No reset time until it is used: the session starts with the first message.
+        {
+          label: "Pro · .claude-work",
+          dir: ".claude-work",
+          session: [0, null],
+          weekly: [46, 2 * DAY + 15 * HOUR],
+          resets: 1,
+          lapses: 3 * DAY + 4 * HOUR,
+        },
+      ],
+    },
   };
   SCENES["first-run"] = SCENES.calm;
   SCENES.failing = SCENES.calm;
@@ -132,8 +156,8 @@
   const gauge = ([used, left], minutes) => ({
     used_percent: used,
     window_minutes: minutes,
-    resets_at: opened + left,
-    resets_in: until(opened + left),
+    resets_at: left === null ? null : opened + left,
+    resets_in: left === null ? null : until(opened + left),
   });
   const quota = (id, label, group, reading, minutes, scope = null) => ({
     id,
@@ -211,7 +235,7 @@
       let cost = perDay * (weekend ? 0.08 + rnd() * 0.35 : 0.55 + rnd() * 0.95);
       if (rnd() > 0.9) cost *= 1.7;
       if (weekend && rnd() > 0.7) cost = 0;
-      if (i === 0) cost = perDay * 0.62;
+      if (i === 0) cost = perDay * (spec.today || 0.62);
       daily.push({ date: day_of(day), cost, tokens: Math.round((cost / blended(4)) * 1e6) });
     }
     const worth = Object.values(kinds).reduce((sum, [share, price]) => sum + share * price, 0);
@@ -359,6 +383,7 @@
         ];
         if (a.fable) quotas.push(quota("weekly_scoped:fable", "Weekly (Fable)", "weekly", a.fable, 10080, "Fable"));
         const banked = Math.max(0, (a.resets || 0) - (usedResets.has(id) ? 1 : 0));
+        const lapses = opened + (a.lapses || 12 * DAY);
         const live = online || i === 0;
         if (!live)
           return {
@@ -402,8 +427,8 @@
               : {
                   available_count: banked,
                   next_credit_id: banked ? "tenure" : null,
-                  next_expires_at: banked ? opened + 12 * DAY : null,
-                  next_expires_in: banked ? until(opened + 12 * DAY) : null,
+                  next_expires_at: banked ? lapses : null,
+                  next_expires_in: banked ? until(lapses) : null,
                 },
           health: quotaHealth(),
         };
@@ -466,7 +491,7 @@
     const add = (provider, account, account_label, q, seed) => {
       const rnd = seeded(seed);
       const span = q.gauge.window_minutes * 60;
-      const end = q.gauge.resets_at;
+      const end = q.gauge.resets_at ?? stop + span;
       const instances = [];
       const session = span < 12 * HOUR;
       if (session) {
@@ -609,7 +634,7 @@
 
     // ---- the window ----
     fit_window_height: ({ height }) =>
-      sizeTo(window.__DEMO__.width, Math.min(760, Math.max(360, Math.round(height)))),
+      sizeTo(window.__DEMO__.width, Math.min(760, Math.max(300, Math.round(height)))),
     set_panel_expanded: ({ expanded }) => sizeTo(expanded ? 940 : 380, 580),
     glass_enabled: () => params.has("glass"),
     open_panel: () => {},

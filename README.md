@@ -16,7 +16,7 @@ The numbers in these pictures are invented; they come from
   you and says when, points to another account that still has room, and offers a
   banked reset when there is one. From four accounts up (or always, or never —
   Settings → Display) the cards give way to one row per account, worst first.
-- **Codex** — live quota windows, plan and credit details, reset credits, and
+- **Codex** — live quota windows, plan and credit details, banked resets, and
   model-aware local token history. Accounts with **Luna Reserve** — the
   separately metered GPT-5.6 Luna allowance Codex opens once the regular limit
   is used up — get its meter under the main ones, marked *standing by* or
@@ -25,9 +25,10 @@ The numbers in these pictures are invented; they come from
 - **Claude** — live account and scoped quota windows plus model-aware local
   Claude Code history. Multiple Claude config directories are supported.
   Accounts with **banked resets** (the ones Claude Code offers at a usage
-  limit) show how many are left and when the next one expires, with a
-  **Use reset** button that claims one the same way Claude Code and T3 Code
-  do. Settings → Alerts can announce new resets and expiring ones.
+  limit) carry a pill beside their name: how many there are and, in its last
+  week, how long the next one has left. Pressing it asks first, then claims one
+  the same way Claude Code and T3 Code do. Settings → Alerts can announce new
+  resets and expiring ones.
 - **Windows** — [a timeline](#the-timeline) of every quota window, past, live
   and next, for today, the week or two weeks.
 - **Settings** — split into Alerts, Display, Widget, Accounts and Advanced
@@ -63,9 +64,9 @@ app wasn't running, where only its two ends are known.
 Four more marks are off until you want them. Settings → Display shows each one
 on a sample meter as you switch it.
 
-**Recent usage** is a violet band at the end of the level for what went over the
-last while. **How far back** sets the reach, from 15 minutes to 3 hours, for
-this and for the marks below.
+**Recent usage** sets what went over the last while apart at the end of the
+level, in another shade of the bar's own colour. **How far back** sets the
+reach, from 15 minutes to 3 hours, for this and for the marks below.
 
 **Burn rate** puts a speed beside the reset time — `›› 14%/h` — measured over
 that reach. Its arrows compare the speed with the fastest pace that still lasts
@@ -151,9 +152,11 @@ list prices to tokens found in local logs; it is not a bill, subscription
 charge, or claim about the provider's internal cost.
 
 The value card on each provider tab adds it up for today, the last 7 days and
-the last 30, in your own calendar days. Picking one of the three lights the days
-it is the sum of, and ranks where they went: by project, by model, by account
-when there are several, or by kind of token.
+the last 30, in your own calendar days. It stays folded to those three sums so
+the limits come first. Picking one opens it: a chart of the month with the days
+it is the sum of lit up, and where they went, ranked by project, by model, by
+account when there are several, or by kind of token. The arrow folds it again,
+and it stays the way you left it.
 
 Each request is priced the way the provider would bill it:
 
@@ -315,14 +318,15 @@ switched on in Settings → Widget, or from the tray menu.
   inside its own bar, the pace mark from the panel's meters, and a dimmer weekly
   bar tucked underneath. Colour names the provider until a window is low
   (amber), or running out or used up (red), by the same rule as the panel's
-  meters and the tray icon.
+  meters and the tray icon. The fills are deeper than the panel's, because here
+  the names are set on top of them.
 - The bars run the way the panel's do, draining or filling up, and change over
   with them.
 - Once every cell has the room, each shows its percentage beside the name: all
   of them or none, since a number missing from one bar would read as a fault. A
   used-up bar shows how long until it's back instead, whatever the width.
-- Settings → Widget → **Recent usage** adds the panel's violet band for what went
-  lately. It is off by default.
+- Settings → Widget → **Recent usage** underlines what went lately, at the end of
+  each bar. It is off by default.
 - Accounts are flowed across two rows, `ceil(n/2)` on top. With one Codex and
   two Claude accounts the first Claude moves up beside the Codex and the second
   spans the row below, so every cell keeps a roughly equal share of the width.
@@ -343,9 +347,9 @@ switched on in Settings → Widget, or from the tray menu.
   some plans) draws that single bar filling the row, rather than a real bar over
   an empty one.
 - Names are measured against the cell they have to fit. One that is too wide
-  loses a leading `claude-`/`codex-` first, being the part that says least, then
-  shrinks to its first word, then to an initial. Widening the widget brings
-  longer names back.
+  keeps the words that tell it from the other accounts, then the first of those,
+  then an initial, so *Pro · .claude* and *Pro · .claude-work* become *Pro* and
+  *work*. Widening the widget brings longer names back.
 - Clicking it toggles the panel, exactly as the tray icon does. It never takes
   focus (`WS_EX_NOACTIVATE`), stays out of Alt-Tab, and hides itself while a
   fullscreen window owns the monitor.
@@ -476,9 +480,9 @@ npm run dev
 serves the panel at <http://localhost:1420/> and the widget at
 <http://localhost:1420/widget.html>, for any browser, with a stand-in for the
 Rust side and invented numbers behind them. `?scene=` picks a situation: `busy`
-(the default), `calm`, `out`, `spent`, `many`, `offline`, `empty`, `first-run`
-or `failing`. `?glass=1` previews the acrylic. It is all in `dev/demo.js`, which
-only the dev server loads, so none of it reaches a build.
+(the default), `calm`, `out`, `spent`, `many`, `twins`, `offline`, `empty`,
+`first-run` or `failing`. `?glass=1` previews the acrylic. It is all in
+`dev/demo.js`, which only the dev server loads, so none of it reaches a build.
 
 ### Icons
 

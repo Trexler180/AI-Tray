@@ -112,7 +112,7 @@ function sample() {
   ].filter(Boolean);
   return `<div class="sample">
     ${meter("Sample session", g, { prefs, recent, readAt: now, now, key: "sample", still: true })}
-    ${keys.length ? `<div class="keys">${keys.map(([k, text]) => `<span><i class="key ${k}"></i>${esc(text)}</span>`).join("")}</div>` : ""}
+    ${keys.length ? `<div class="keys ${prefs.meterFillsUp ? "fills" : "drains"}">${keys.map(([k, text]) => `<span><i class="key ${k}"></i>${esc(text)}</span>`).join("")}</div>` : ""}
   </div>`;
 }
 
@@ -140,7 +140,7 @@ function display() {
       sample() +
         pref("meterFillsUp", "Fill up as you use", `${prefs.meterFillsUp ? "Empty at first, full" : "Full at first, empty"} when used up. The widget too.`) +
         pref("meterPaceLine", "Pace mark", "Where an even pace would have the bar by now") +
-        pref("showRecentBurn", "Recent usage", "A violet band for what went lately") +
+        pref("showRecentBurn", "Recent usage", "Sets what went lately apart, at the bar's end") +
         pref("showBurnRate", "Burn rate", "› will last, ›› close, ››› runs out before the reset") +
         pref("showBurnProjection", "Run-out projection", "Stripes for how much more goes by the reset") +
         pref("meterMotion", "Live motion", "Bars keep moving between refreshes") +
@@ -204,7 +204,7 @@ function widget() {
       option("show_pace", "Pace marks", "Where an even pace would have each bar", w.show_pace !== false) +
       option("show_weekly", "Weekly bars", "A thinner bar under each session", w.show_weekly !== false) +
       option("show_figures", "Percentages", "Beside the names, once every bar has the room", w.show_figures !== false) +
-      option("show_recent", "Recent usage", "A violet band for what went lately", w.show_recent === true) +
+      option("show_recent", "Recent usage", "Underlines what went lately, at the bar's end", w.show_recent === true) +
       widgetLayout();
     // Dragging keeps to one taskbar, so this is the only way across screens.
     if (state.widgetMonitors.length > 1)
