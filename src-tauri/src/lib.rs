@@ -4,6 +4,7 @@ mod auth;
 mod claude;
 mod codex;
 mod forecast;
+mod history;
 mod history_cache;
 mod http;
 mod live;
@@ -14,13 +15,14 @@ mod startup;
 mod tray;
 mod updates;
 mod util;
+mod value;
 mod visibility;
 mod widget;
 mod windows_history;
 
 use alerts::{AlertOptions, AlertState, NotificationSettings};
 use updates::{UpdateSettings, UpdateSnapshot, UpdateState};
-use models::{ClaudeAccountUsage, Usage};
+use models::{ClaudeAccountUsage, DataSource, Usage};
 use windows_history::{RecentBurn, WindowHistory};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -365,6 +367,9 @@ pub(crate) fn collect_usage_sync() -> Usage {
         codex.primary = l.primary;
         codex.secondary = l.secondary;
         codex.quotas = l.quotas;
+    } else if !codex.quotas.is_empty() {
+        // There are numbers on show after all: the last ones the logs saw.
+        codex.health.source = DataSource::LocalLogs;
     }
     // Reset credits come from a separate live endpoint. Having reachable credit
     // data also means a Codex session exists, so surface the tab even if the
@@ -377,8 +382,8 @@ pub(crate) fn collect_usage_sync() -> Usage {
     }
     // Live Claude gauges are per-account. The active account also fills the
     // top-level gauges, so the alert windows and any single-account view keep
-    // reading `claude.five_hour`/`seven_day` unchanged. Cost/token history
-    // stays machine-wide on `claude` since the logs carry no account id.
+    // reading `claude.five_hour`/`seven_day` unchanged. The token history on
+    // `claude` covers every account at once, split by the folder it was in.
     if !claude_accounts.is_empty() {
         // Having any configured account makes the Claude tab (and its folder
         // management UI) available even before a live fetch succeeds.
@@ -946,8 +951,14 @@ pub fn run() {
                         api.prevent_exit();
                     }
                 }
-                // Hand the system-wide foreground hook back before going away.
-                tauri::RunEvent::Exit => widget::uninstall_foreground_hook(),
+                tauri::RunEvent::Exit => {
+                    // Hand the system-wide foreground hook back before going
+                    // away.
+                    widget::uninstall_foreground_hook();
+                    // So the next start picks up where this one ends.
+                    codex::save_history_cache();
+                    claude::save_history_cache();
+                }
                 _ => {}
             }
         });

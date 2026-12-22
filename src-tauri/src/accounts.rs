@@ -99,6 +99,11 @@ fn norm(p: &str) -> String {
     clean(p).replace('/', "\\").to_lowercase()
 }
 
+/// The id an account goes by everywhere: its directory, cleaned up.
+pub fn id_of(dir: &Path) -> String {
+    clean(&dir.to_string_lossy())
+}
+
 /// Every config directory we know about: the default `~/.claude` first, then
 /// each user-added one (deduped, the default never duplicated).
 pub fn account_dirs() -> Vec<PathBuf> {
@@ -174,7 +179,7 @@ pub fn list() -> Vec<ClaudeAccount> {
     account_dirs()
         .into_iter()
         .map(|dir| {
-            let id = clean(&dir.to_string_lossy());
+            let id = id_of(&dir);
             let is_home = home_norm.as_deref() == Some(norm(&id).as_str());
             let subscription_type = read_subscription(&dir);
             let label =

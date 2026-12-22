@@ -12,8 +12,9 @@
 //   busy       a session heading for empty, with everything else in play
 //   calm       nothing near a limit
 //   out        Codex used up and drawing on its reserve
+//   spent      every session used up
 //   many       five accounts, which switches on the compact Overview
-//   offline    live endpoints unreachable, old numbers from logs
+//   offline    live endpoints unreachable: old numbers, and one account with none
 //   empty      neither CLI installed
 //   first-run  the setup card, with everything off
 //   failing    every refresh fails
@@ -103,6 +104,13 @@
         },
       ],
     },
+    spent: {
+      codex: { plan: "plus", session: [100, 2 * HOUR + 10 * MIN], weekly: [71, 2 * DAY + 3 * HOUR] },
+      claude: [
+        { label: "Max", session: [100, 38 * MIN], weekly: [88, 1 * DAY + 2 * HOUR], resets: 1 },
+        { label: "Team", dir: ".claude-work", session: [64, 3 * HOUR + 10 * MIN], weekly: [100, 2 * DAY + 2 * HOUR] },
+      ],
+    },
     many: {
       codex: { plan: "pro", session: [64, 2 * HOUR + 2 * MIN], weekly: [52, 2 * DAY + 20 * HOUR] },
       claude: [
@@ -119,7 +127,7 @@
   SCENES.empty = { codex: null, claude: [] };
   const spec = SCENES[scene] || SCENES.busy;
   const opened = now();
-  const live = scene !== "offline";
+  const online = scene !== "offline";
 
   const gauge = ([used, left], minutes) => ({
     used_percent: used,
@@ -148,8 +156,9 @@
     files_skipped: 0,
     ...extra,
   });
+  // Numbers fetched a while ago still count as live, with their age beside them.
   const quotaHealth = () =>
-    live
+    online
       ? health("live_api")
       : health("memory_cache", {
           fetched_at: now() - 11 * MIN,
@@ -157,17 +166,45 @@
           error_kind: "offline",
           error_message: "The usage endpoint could not be reached.",
         });
+  const lapsed = () =>
+    health("unavailable", {
+      error_kind: "unauthorized",
+      error_message: "The sign-in for this account has expired.",
+    });
 
-  // ---------- history ----------
-  const FOLDERS = ["atlas-api", "storefront", "design-tokens", "infra", "field-notes", "sandbox"];
+  // ---------- value ----------
+  const pad = (n) => String(n).padStart(2, "0");
+  const day_of = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const FOLDERS = [
+    // name, then its share of today, of the week and of the month
+    ["atlas-api", 0.52, 0.41, 0.36],
+    ["storefront", 0.31, 0.22, 0.24],
+    ["design-tokens", 0, 0.16, 0.17],
+    ["infra", 0.17, 0.12, 0.1],
+    ["field-notes", 0, 0.07, 0.07],
+    ["sandbox", 0, 0.02, 0.04],
+    ["old-dashboard", 0, 0, 0.02],
+  ];
+  const estimate = (extra = {}) => ({
+    confidence: "high",
+    catalog_version: "demo.1",
+    pricing_reviewed_at: day_of(new Date(Date.now() - 17 * DAY * 1000)),
+    pricing_stale: false,
+    unknown_models: [],
+    ...extra,
+  });
 
-  // Thirty days of value that look like someone's month: busy weekdays, quiet
-  // weekends, the odd big day, and a today that isn't over.
-  function history(seed, perDay, models, breakdown) {
+  // Thirty days that look like someone's month: busy weekdays, quiet weekends,
+  // the odd big day, and a today that isn't over.
+  //
+  // `models` are [id, dollars per million tokens all in, share of today, of the
+  // week, of the month]. `kinds` are [share of the tokens, list price], which is
+  // enough to say what each kind came to. `accounts` are [id, share].
+  function history(seed, perDay, models, kinds, accounts = []) {
     const rnd = seeded(seed);
-    const daily = [];
     const today = new Date();
-    const per = models.map(() => 0);
+    const blended = (at) => 1 / models.reduce((sum, m) => sum + m[at] / m[1], 0);
+    const daily = [];
     for (let i = 29; i >= 0; i--) {
       const day = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
       const weekend = day.getDay() === 0 || day.getDay() === 6;
@@ -175,67 +212,55 @@
       if (rnd() > 0.9) cost *= 1.7;
       if (weekend && rnd() > 0.7) cost = 0;
       if (i === 0) cost = perDay * 0.62;
-      const tokens = models.reduce((sum, m, k) => {
-        per[k] += cost * m.share;
-        return sum + ((cost * m.share) / m.perMillion) * 1e6;
-      }, 0);
-      const pad = (n) => String(n).padStart(2, "0");
-      daily.push({
-        date: `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`,
-        tokens: Math.round(tokens),
-        cost,
-      });
+      daily.push({ date: day_of(day), cost, tokens: Math.round((cost / blended(4)) * 1e6) });
     }
-    const cost_30d = daily.reduce((s, d) => s + d.cost, 0);
-    const tokens_30d = daily.reduce((s, d) => s + d.tokens, 0);
-    const last = daily[daily.length - 1];
-    const weights = [0.38, 0.24, 0.17, 0.11, 0.07, 0.03];
-    const today_weights = [0.52, 0.31, 0, 0.17, 0, 0];
+    const worth = Object.values(kinds).reduce((sum, [share, price]) => sum + share * price, 0);
+    const period = (days, at) => {
+      const span = daily.slice(-days);
+      const cost = span.reduce((sum, d) => sum + d.cost, 0);
+      const total = span.reduce((sum, d) => sum + d.tokens, 0);
+      return {
+        cost,
+        tokens: total,
+        kinds: Object.fromEntries(
+          Object.entries(kinds).map(([kind, [share, price]]) => [
+            kind,
+            { tokens: Math.round(total * share), cost: (cost * share * price) / worth },
+          ])
+        ),
+        models: models
+          .filter((m) => m[at + 2])
+          .map((m) => ({
+            model: m[0],
+            cost: cost * m[at + 2],
+            tokens: Math.round(((cost * m[at + 2]) / m[1]) * 1e6),
+            confidence: "high",
+          })),
+        projects: FOLDERS.filter((f) => f[at + 1]).map((f) => ({
+          name: f[0],
+          path: `D:\\code\\${f[0]}`,
+          cost: cost * f[at + 1],
+          tokens: Math.round(total * f[at + 1]),
+        })),
+        accounts: accounts.map(([id, share]) => ({ id, cost: cost * share, tokens: Math.round(total * share) })),
+      };
+    };
     return {
-      cost_today: last.cost,
-      tokens_today: last.tokens,
-      cost_30d,
-      tokens_30d,
       daily,
-      models: models
-        .map((m, k) => ({
-          model: m.model,
-          tokens: Math.round((per[k] / m.perMillion) * 1e6),
-          value: per[k],
-          confidence: "high",
-        }))
-        .sort((a, b) => a.model.localeCompare(b.model)),
-      token_breakdown: Object.fromEntries(
-        Object.entries(breakdown).map(([key, share]) => [key, Math.round(tokens_30d * share)])
-      ),
-      projects: FOLDERS.map((name, k) => ({
-        name,
-        path: `D:\\code\\${name}`,
-        cost_today: last.cost * today_weights[k],
-        tokens_today: Math.round(last.tokens * today_weights[k]),
-        cost_30d: cost_30d * weights[k],
-        tokens_30d: Math.round(tokens_30d * weights[k]),
-      })),
-      estimate: {
-        confidence: "high",
-        catalog_version: "demo.1",
-        pricing_reviewed_at: daily[12].date,
-        pricing_stale: false,
-        unknown_models: [],
-      },
+      today: period(1, 0),
+      week: period(7, 1),
+      month: period(30, 2),
+      estimate: estimate(),
       history_health: health("local_logs", { files_scanned: 2, files_cached: 148 }),
     };
   }
+  const NOTHING = { cost: 0, tokens: 0, kinds: {}, models: [], projects: [], accounts: [] };
   const NO_HISTORY = {
-    cost_today: 0,
-    tokens_today: 0,
-    cost_30d: 0,
-    tokens_30d: 0,
     daily: [],
-    models: [],
-    token_breakdown: { input: 0, cached_input: 0, output: 0, reasoning_output: 0, cache_creation: 0, cache_read: 0 },
-    projects: [],
-    estimate: { confidence: "high", catalog_version: "demo.1", pricing_reviewed_at: "", pricing_stale: false, unknown_models: [] },
+    today: NOTHING,
+    week: NOTHING,
+    month: NOTHING,
+    estimate: estimate(),
     history_health: health("unavailable"),
   };
 
@@ -243,23 +268,28 @@
     11,
     21,
     [
-      { model: "gpt-6-sol", share: 0.51, perMillion: 0.34 },
-      { model: "gpt-5.6-sol", share: 0.29, perMillion: 0.66 },
-      { model: "gpt-5.6-terra", share: 0.16, perMillion: 0.31 },
-      { model: "gpt-6-luna", share: 0.04, perMillion: 0.02 },
+      ["gpt-6.3-astra", 2.38, 0.82, 0.58, 0.51],
+      ["gpt-6.2-sol", 0.59, 0.12, 0.27, 0.29],
+      ["gpt-6.1-terra", 0.3, 0.06, 0.12, 0.16],
+      ["gpt-6-luna", 0.03, 0, 0.03, 0.04],
     ],
-    { input: 0.971, cached_input: 0.862, output: 0.029, reasoning_output: 0.012, cache_creation: 0, cache_read: 0 }
+    { input: [0.109, 8], cache_read: [0.862, 0.4], output: [0.029, 40] }
   );
   const claudeHistory = history(
     29,
     44,
     [
-      { model: "claude-opus-5-5", share: 0.63, perMillion: 0.58 },
-      { model: "claude-sonnet-5-5", share: 0.24, perMillion: 0.31 },
-      { model: "claude-fable-5-1", share: 0.1, perMillion: 1.24 },
-      { model: "claude-haiku-4-5-20251001", share: 0.03, perMillion: 0.17 },
+      ["claude-opus-5-6", 1.05, 0.66, 0.6, 0.63],
+      ["claude-sonnet-5-6", 0.53, 0.22, 0.27, 0.24],
+      ["claude-fable-5-2", 1.92, 0.12, 0.11, 0.1],
+      ["claude-haiku-5-5-20261008", 0.03, 0, 0.02, 0.03],
     ],
-    { input: 0.008, cached_input: 0, output: 0.021, reasoning_output: 0, cache_creation: 0.052, cache_read: 0.919 }
+    { input: [0.008, 4], cache_write: [0.052, 8], cache_read: [0.919, 0.2], output: [0.021, 20] },
+    spec.claude.map((a, i, all) => [
+      `C:\\Users\\you\\${a.dir || ".claude"}`,
+      // Halving, with the last taking what is left, so they come to one.
+      i === all.length - 1 ? 0.5 ** i : 0.5 ** (i + 1),
+    ])
   );
 
   // ---------- the snapshot ----------
@@ -301,7 +331,7 @@
     const credits = Array.from({ length: Math.max(0, (c.resets || 0) - spent) }, (_, n) => credit(n + 1 + spent));
     return {
       available: true,
-      live,
+      live: true,
       plan_type: c.plan,
       primary: quotas[0].gauge,
       secondary: quotas[1].gauge,
@@ -329,6 +359,23 @@
         ];
         if (a.fable) quotas.push(quota("weekly_scoped:fable", "Weekly (Fable)", "weekly", a.fable, 10080, "Fable"));
         const banked = Math.max(0, (a.resets || 0) - (usedResets.has(id) ? 1 : 0));
+        const live = online || i === 0;
+        if (!live)
+          return {
+            id,
+            label: labels[id] || a.label,
+            subscription_type: "max",
+            active: false,
+            removable: true,
+            live,
+            five_hour: null,
+            seven_day: null,
+            seven_day_model: null,
+            quotas: [],
+            extra_usage: null,
+            resets: null,
+            health: lapsed(),
+          };
         return {
           id,
           label: labels[id] || a.label,
@@ -369,7 +416,7 @@
     const first = accounts[0];
     return {
       available: accounts.length > 0,
-      live: live && accounts.length > 0,
+      live: accounts.length > 0,
       five_hour: first?.five_hour || null,
       seven_day: first?.seven_day || null,
       seven_day_model: first?.seven_day_model || null,
@@ -511,6 +558,7 @@
     width: 114,
     show_pace: true,
     show_weekly: true,
+    show_figures: true,
     show_recent: false,
     recent_minutes: 60,
     account_rows: {},

@@ -598,26 +598,23 @@ function chart(daily, claude) {
 // The working directories the value came from, most expensive first: today's
 // when there is any yet, otherwise the month's. The top few by name, the rest
 // folded into one row.
-function projectList(projects) {
-  const list = projects || [];
-  if (!list.length) return "";
-  const today = list.some((p) => p.cost_today > 0);
-  const cost = (p) => (today ? p.cost_today : p.cost_30d);
-  const rows = [...list].filter((p) => cost(p) > 0).sort((a, b) => cost(b) - cost(a));
+function projectList({ today: day, month }) {
+  const today = day.cost > 0;
+  const rows = (today ? day : month).projects.filter((p) => p.cost > 0);
   if (!rows.length) return "";
   const shown = rows.slice(0, 3);
   const rest = rows.slice(3);
-  const top = cost(shown[0]);
+  const top = shown[0].cost;
   const row = (name, title, value) => `<div class="proj-row" title="${esc(title)}">
       <span class="nm">${esc(name)}</span>
       <span class="tr"><i style="width:${Math.max(2, (value / top) * 100)}%"></i></span>
       <span class="v">${usd(value)}</span></div>`;
-  let html = shown.map((p) => row(p.name, p.path || "Folder not recorded", cost(p))).join("");
+  let html = shown.map((p) => row(p.name, p.path || "Folder not recorded", p.cost)).join("");
   if (rest.length)
     html += row(
       `${rest.length} other${rest.length === 1 ? "" : "s"}`,
       rest.map((p) => p.name).join(", "),
-      rest.reduce((sum, p) => sum + cost(p), 0)
+      rest.reduce((sum, p) => sum + p.cost, 0)
     );
   return `<div class="proj">
     <div class="proj-lab"><span>${today ? "Today" : "Last 30 days"} by project</span></div>
@@ -701,7 +698,7 @@ function header(title, extras = "", opts = {}) {
 }
 
 // ---------- merged value + history card ----------
-function valueCard(estimate, health, today, todayTok, m30, tok30, daily, claude, projects) {
+function valueCard(estimate, health, today, todayTok, m30, tok30, daily, claude, history) {
   const confidence = estimate?.confidence || "low";
   const shaky = confidence !== "high" || !!estimate?.pricing_stale;
   const reviewed = estimate?.pricing_reviewed_at
@@ -736,7 +733,7 @@ function valueCard(estimate, health, today, todayTok, m30, tok30, daily, claude,
       </div>
     </div>
     ${chart(daily, claude)}
-    ${projectList(projects)}
+    ${projectList(history)}
   </div>`;
 }
 
@@ -907,13 +904,13 @@ function renderCodex() {
   html += valueCard(
     c.estimate,
     c.history_health,
-    c.cost_today,
-    c.tokens_today,
-    c.cost_30d,
-    c.tokens_30d,
+    c.today.cost,
+    c.today.tokens,
+    c.month.cost,
+    c.month.tokens,
     c.daily,
     false,
-    c.projects
+    c
   );
   return html;
 }
@@ -996,16 +993,16 @@ function renderClaude() {
   html += valueCard(
     c.estimate,
     c.history_health,
-    c.cost_today,
-    c.tokens_today,
-    c.cost_30d,
-    c.tokens_30d,
+    c.today.cost,
+    c.today.tokens,
+    c.month.cost,
+    c.month.tokens,
     c.daily,
     true,
-    c.projects
+    c
   );
   if (multi)
-    html += `<div class="sec-sub">Combined across all accounts — local logs aren't per-account.</div>`;
+    html += `<div class="sec-sub">Combined across all accounts.</div>`;
   return html;
 }
 
@@ -1217,7 +1214,7 @@ function overviewCodexCard(cx) {
     <div class="ov-head">
       <div class="ov-name">Codex ${healthBadge(cx.health)}
         ${cx.plan_type ? `<span class="pill">${esc(cx.plan_type)}</span>` : ""}</div>
-      <span class="ov-cost">${usd(cx.cost_today)} today</span>
+      <span class="ov-cost">${usd(cx.today.cost)} today</span>
     </div>`;
   if ((cx.quotas || []).length) {
     for (const quota of cx.quotas) {
@@ -1254,7 +1251,7 @@ function overviewClaudeCard(cl, accounts) {
     <div class="ov-head">
       <div class="ov-name">Claude
         ${multi ? "" : healthBadge(accounts.length ? accounts[0].health : null)}</div>
-      <span class="ov-cost">${usd(cl.cost_today)} today</span>
+      <span class="ov-cost">${usd(cl.today.cost)} today</span>
     </div>`;
   if (accounts.length) {
     for (const a of accounts) {
@@ -1287,7 +1284,7 @@ function renderOverview() {
   // screen shouldn't be quietly inside its total. It can only be split by
   // provider, not by account — the local logs the cost comes from carry no
   // account id — so hiding one of several Claude accounts leaves it whole.
-  const today = (codex ? cx.cost_today : 0) + (claude ? cl.cost_today : 0);
+  const today = (codex ? cx.today.cost : 0) + (claude ? cl.today.cost : 0);
   // "API value", not "today" alone: a bare dollar figure in the header reads as
   // a bill, which is the one thing it isn't.
   const valueTip =

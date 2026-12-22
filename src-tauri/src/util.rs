@@ -1,6 +1,6 @@
-use crate::models::{DayBucket, Gauge, ProjectUsage, QuotaWindow};
-use chrono::{Duration, Local};
-use std::collections::BTreeMap;
+use crate::models::{Gauge, QuotaWindow};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// A folder to use in place of the home directory, from `AI_USAGE_HOME`.
@@ -68,61 +68,25 @@ pub fn write_atomic(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> 
     }
 }
 
-/// Local calendar date as YYYY-MM-DD.
-pub fn today_str() -> String {
-    Local::now().format("%Y-%m-%d").to_string()
+/// A field that is only of use as text. Anything else reads as missing, so that
+/// one field changing its shape doesn't lose the line it's in. For use with
+/// `deserialize_with`, like the next.
+pub fn json_text<'de, D: Deserializer<'de>>(field: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(field)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
-/// Expand a sparse per-day map into the last `days` calendar days (oldest
-/// first), filling gaps with zeros so the chart reflects real time.
-pub fn fill_daily(per_day: &BTreeMap<String, (u64, f64)>, days: i64) -> Vec<DayBucket> {
-    let today = Local::now().date_naive();
-    (0..days)
-        .rev()
-        .map(|i| {
-            let date = (today - Duration::days(i)).format("%Y-%m-%d").to_string();
-            let (tokens, cost) = per_day.get(&date).copied().unwrap_or((0, 0.0));
-            DayBucket { date, tokens, cost }
-        })
-        .collect()
+/// A field that counts something, where anything but a count is none.
+pub fn json_count<'de, D: Deserializer<'de>>(field: D) -> Result<u64, D::Error> {
+    Ok(Value::deserialize(field)?.as_u64().unwrap_or(0))
 }
 
-/// Running per-directory totals while a scanner walks its events. Both CLIs log
-/// the working directory a session ran in, so this is shared rather than
-/// written twice.
-#[derive(Default)]
-pub struct ProjectTally(BTreeMap<String, ProjectUsage>);
-
-impl ProjectTally {
-    pub fn add(&mut self, cwd: Option<&str>, today: bool, tokens: u64, cost: f64) {
-        let path = cwd.unwrap_or("").trim_end_matches(['/', '\\']).to_string();
-        let entry = self.0.entry(path.clone()).or_insert_with(|| ProjectUsage {
-            name: project_name(&path),
-            path,
-            ..Default::default()
-        });
-        entry.tokens_30d += tokens;
-        entry.cost_30d += cost;
-        if today {
-            entry.tokens_today += tokens;
-            entry.cost_today += cost;
-        }
-    }
-
-    /// Most expensive first. Names are only the last path component, so two
-    /// directories that share one keep their own rows and their own paths.
-    pub fn finish(self) -> Vec<ProjectUsage> {
-        let mut out: Vec<ProjectUsage> = self.0.into_values().collect();
-        out.sort_by(|a, b| b.cost_30d.total_cmp(&a.cost_30d));
-        out
-    }
-}
-
-fn project_name(path: &str) -> String {
-    path.rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or("Unknown folder")
-        .to_string()
+/// Unix seconds of a timestamp as the CLIs log them.
+pub fn unix_time(rfc3339: &str) -> Option<i64> {
+    let time = chrono::DateTime::parse_from_rfc3339(rfc3339).ok()?;
+    Some(time.timestamp())
 }
 
 /// Human "time remaining" until a unix timestamp, e.g. "36m", "2d 18h".
@@ -256,11 +220,11 @@ pub fn codex_additional_quotas(
 /// recent ones.
 ///
 /// The fixtures are written with absolute dates, but everything asserted about
-/// them reads a window measured from `now` — `tokens_30d`, the daily buckets.
-/// Left alone they pass until the fixture turns 30 days old and then fail for a
-/// reason that has nothing to do with the code under test, which is exactly
-/// what happened. `remap` pairs each date string in the file with how many days
-/// before today it should land on, so the spacing between them survives.
+/// them is measured from `now`: the month's total, the days. Left alone they
+/// pass until the fixture turns 30 days old and then fail for a reason that has
+/// nothing to do with the code under test, which is exactly what happened.
+/// `remap` pairs each date string in the file with how many days before today
+/// it should land on, so the spacing between them survives.
 #[cfg(test)]
 pub fn copy_fixture_dated(src: &std::path::Path, dest: &std::path::Path, remap: &[(&str, i64)]) {
     let mut text = std::fs::read_to_string(src).expect("fixture is readable");
@@ -274,7 +238,7 @@ pub fn copy_fixture_dated(src: &std::path::Path, dest: &std::path::Path, remap: 
 /// fixtures and the session folder layout both use.
 #[cfg(test)]
 pub fn days_ago_utc(days: i64) -> String {
-    (chrono::Utc::now() - Duration::days(days))
+    (chrono::Utc::now() - chrono::Duration::days(days))
         .format("%Y-%m-%d")
         .to_string()
 }
@@ -404,41 +368,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fill_daily_covers_every_day() {
-        let mut map = BTreeMap::new();
-        map.insert(today_str(), (100u64, 1.5f64));
-        let out = fill_daily(&map, 14);
-        assert_eq!(out.len(), 14);
-        assert_eq!(out.last().unwrap().date, today_str());
-        assert_eq!(out.last().unwrap().tokens, 100);
-        assert_eq!(out[0].tokens, 0);
-        // strictly ascending dates
-        assert!(out.windows(2).all(|w| w[0].date < w[1].date));
-    }
-}
-
-#[cfg(test)]
-mod project_tests {
-    use super::*;
-
-    #[test]
-    fn projects_are_keyed_by_path_and_named_by_their_last_folder() {
-        let mut tally = ProjectTally::default();
-        tally.add(Some(r"E:\Coding\AI Usage Tray\"), true, 100, 1.5);
-        tally.add(Some(r"E:\Coding\AI Usage Tray"), false, 50, 0.5);
-        tally.add(Some("/home/me/web"), false, 10, 3.0);
-        tally.add(None, true, 5, 0.1);
-        let projects = tally.finish();
-        assert_eq!(projects.len(), 3);
-        // Most expensive over the month first.
-        assert_eq!(projects[0].name, "web");
-        assert_eq!(projects[1].name, "AI Usage Tray");
-        assert_eq!(projects[1].tokens_30d, 150);
-        assert_eq!(projects[1].tokens_today, 100);
-        assert!((projects[1].cost_today - 1.5).abs() < 1e-9);
-        assert_eq!(projects[2].name, "Unknown folder");
     }
 }

@@ -1,315 +1,348 @@
-use crate::models::{ClaudeUsage, DataHealth, DataSource, EstimateConfidence, ModelUsage};
-use crate::pricing;
-use crate::util::today_str;
-use chrono::{DateTime, Local, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use crate::history_cache::{modified_ms, Candidate, ScanRecord};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+//! What Claude Code's session logs say was used, across every account folder.
+
+use crate::alerts::Provider;
+use crate::history::{id_of, Index, Log, LogFile, Page, Tokens};
+use crate::models::ClaudeUsage;
+use crate::util::{json_count, json_text, unix_time};
+use crate::{accounts, pricing, value};
+use memchr::memmem;
+use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use walkdir::WalkDir;
 
-/// 2: records carry the session's working directory, for value per project.
-const CACHE_VERSION: u32 = 2;
-static COLLECT_LOCK: Mutex<()> = Mutex::new(());
+static INDEX: Mutex<Index<Sessions>> = Mutex::new(Index::new());
+
+/// Tolerant of poisoning: one scan that panicked must not take the history down
+/// for as long as the app runs.
+fn index() -> MutexGuard<'static, Index<Sessions>> {
+    INDEX.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 pub fn clear_history_cache() -> std::io::Result<()> {
-    let _guard = COLLECT_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    crate::history_cache::clear("claude")
+    index().clear()
 }
 
-fn projects_roots() -> Vec<PathBuf> {
-    crate::accounts::account_dirs()
-        .into_iter()
-        .map(|dir| dir.join("projects"))
-        .filter(|path| path.is_dir())
-        .collect()
+pub fn save_history_cache() {
+    index().save();
 }
 
-fn jsonl_files(roots: &[PathBuf], min_mtime: std::time::SystemTime) -> Vec<Candidate> {
-    roots
-        .iter()
-        .flat_map(|root| WalkDir::new(root).into_iter().filter_map(Result::ok))
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            if metadata
-                .modified()
-                .ok()
-                .is_some_and(|time| time < min_mtime)
-            {
-                return None;
-            }
-            let path = path.to_path_buf();
-            Some(Candidate {
-                key: path.to_string_lossy().to_ascii_lowercase(),
-                size: metadata.len(),
-                modified_ms: modified_ms(&metadata),
-                path,
-            })
-        })
-        .collect()
-}
+struct Sessions;
 
-#[derive(Clone, Deserialize, Serialize)]
-struct ClaudeEvent {
-    ts: i64,
-    identity: String,
-    model: String,
-    input: u64,
-    output: u64,
-    cache_write: u64,
-    cache_read: u64,
-}
+impl Log for Sessions {
+    const NAME: &'static str = "claude";
+    /// 2: records carry the session's working directory, for value per project.
+    /// 3: the shared index of `history.rs`, with hour-long cache writes apart.
+    const VERSION: u32 = 3;
+    type State = ();
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-struct FileRecord {
-    observed_size: u64,
-    modified_ms: u64,
-    processed_offset: u64,
-    /// The directory the session ran in, from the first line that names it.
-    #[serde(default)]
-    cwd: Option<String>,
-    events: Vec<ClaudeEvent>,
-}
-
-impl ScanRecord for FileRecord {
-    fn observed_size(&self) -> u64 {
-        self.observed_size
-    }
-    fn observed_modified_ms(&self) -> u64 {
-        self.modified_ms
-    }
-    fn processed_offset(&self) -> u64 {
-        self.processed_offset
-    }
-    fn prune_before(&mut self, cutoff: i64) -> bool {
-        let before = self.events.len();
-        self.events.retain(|event| event.ts >= cutoff);
-        before != self.events.len()
-    }
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Cache {
-    files: BTreeMap<String, FileRecord>,
-}
-
-fn append_file(candidate: &Candidate, mut record: FileRecord) -> std::io::Result<FileRecord> {
-    let mut file = File::open(&candidate.path)?;
-    file.seek(SeekFrom::Start(record.processed_offset))?;
-    let mut reader = BufReader::new(file);
-    let mut offset = record.processed_offset;
-    loop {
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
-            break;
+    fn read_line(line: &[u8], page: &mut Page<()>) {
+        // Most of a log is what was said and what tools returned. Text that
+        // merely mentions usage has its quotes escaped, so this doesn't stop
+        // for it.
+        if memmem::find(line, b"\"usage\"").is_none() {
+            return;
         }
-        if !line.ends_with('\n') {
-            break;
-        }
-        offset += bytes as u64;
-        if !line.contains("usage") {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let Ok(entry) = serde_json::from_slice::<Entry>(line) else {
+            return;
         };
-        if record.cwd.is_none() {
-            record.cwd = value["cwd"].as_str().map(str::to_string);
+        if page.cwd.is_none() {
+            page.cwd = entry.cwd;
         }
-        if value["type"] != "assistant" {
-            continue;
+        if entry.kind.as_deref() != Some("assistant") {
+            return;
         }
-        let message = &value["message"];
-        let usage = &message["usage"];
-        let model = message["model"].as_str().unwrap_or("");
-        if usage.is_null() || model.is_empty() || model == "<synthetic>" {
-            continue;
-        }
-        let ts = value["timestamp"]
-            .as_str()
-            .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
-            .map(|timestamp| timestamp.with_timezone(&Utc).timestamp());
-        let Some(ts) = ts else {
-            continue;
+        let Some(message) = entry.message else { return };
+        let (Some(usage), Some(model)) = (message.usage, message.model) else {
+            return;
         };
-        let id = message["id"].as_str().unwrap_or("");
-        let request = value["requestId"].as_str().unwrap_or("");
-        let identity = if id.is_empty() && request.is_empty() {
-            String::new()
+        let Some(ts) = entry.timestamp.as_deref().and_then(unix_time) else {
+            return;
+        };
+        // Written by Claude Code itself, for errors and interruptions.
+        if model.is_empty() || model == "<synthetic>" {
+            return;
+        }
+        let model = if usage.speed.as_deref() == Some("fast") {
+            pricing::fast_id(&model)
         } else {
-            format!("{id}:{request}")
+            model
         };
-        let event = ClaudeEvent {
+        // One reply is logged once per part of it, each time with the usage of
+        // the whole, and again in full wherever the session is resumed.
+        let id = match (
+            message.id.unwrap_or_default(),
+            entry.request_id.unwrap_or_default(),
+        ) {
+            (id, request) if id.is_empty() && request.is_empty() => 0,
+            (id, request) => id_of(&[&id, &request]),
+        };
+        let long = usage
+            .cache_creation
+            .map_or(0, |written| written.hour)
+            .min(usage.cache_write);
+        page.add(
             ts,
-            identity,
-            model: model.to_string(),
-            input: usage["input_tokens"].as_u64().unwrap_or(0),
-            output: usage["output_tokens"].as_u64().unwrap_or(0),
-            cache_write: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-            cache_read: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
-        };
-        if event.input + event.output + event.cache_write + event.cache_read > 0 {
-            record.events.push(event);
+            id,
+            &model,
+            Tokens {
+                input: usage.input,
+                cache_write: usage.cache_write - long,
+                cache_write_long: long,
+                cache_read: usage.cache_read,
+                output: usage.output,
+            },
+        );
+    }
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(rename = "type", default, deserialize_with = "json_text")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "json_text")]
+    timestamp: Option<String>,
+    #[serde(default, deserialize_with = "json_text")]
+    cwd: Option<String>,
+    #[serde(rename = "requestId", default, deserialize_with = "json_text")]
+    request_id: Option<String>,
+    message: Option<Message>,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(default, deserialize_with = "json_text")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "json_text")]
+    model: Option<String>,
+    usage: Option<Used>,
+}
+
+#[derive(Deserialize)]
+struct Used {
+    #[serde(rename = "input_tokens", default, deserialize_with = "json_count")]
+    input: u64,
+    #[serde(rename = "output_tokens", default, deserialize_with = "json_count")]
+    output: u64,
+    /// All of them, however long they last.
+    #[serde(
+        rename = "cache_creation_input_tokens",
+        default,
+        deserialize_with = "json_count"
+    )]
+    cache_write: u64,
+    #[serde(
+        rename = "cache_read_input_tokens",
+        default,
+        deserialize_with = "json_count"
+    )]
+    cache_read: u64,
+    cache_creation: Option<Written>,
+    #[serde(default, deserialize_with = "json_text")]
+    speed: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Written {
+    #[serde(
+        rename = "ephemeral_1h_input_tokens",
+        default,
+        deserialize_with = "json_count"
+    )]
+    hour: u64,
+}
+
+/// Every log under the `projects` folder of each of `roots`, however deep:
+/// subagents write theirs in folders of their own.
+fn logs(roots: &[PathBuf]) -> Vec<LogFile> {
+    let mut files = Vec::new();
+    for (root, dir) in roots.iter().enumerate() {
+        for entry in WalkDir::new(dir.join("projects"))
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
+                let path = entry.into_path();
+                let key = path.to_string_lossy().to_ascii_lowercase();
+                files.extend(LogFile::stat(path, key, root));
+            }
         }
     }
-    record.observed_size = candidate.size;
-    record.modified_ms = candidate.modified_ms;
-    record.processed_offset = offset;
-    Ok(record)
+    files
 }
 
 pub fn collect() -> ClaudeUsage {
-    // Poison-tolerant for the same reason as the Codex scanner: one panicked
-    // scan must not take Claude history down for the rest of the session.
-    let _guard = COLLECT_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let roots = projects_roots();
-    if roots.is_empty() {
-        return ClaudeUsage::default();
-    }
-    collect_from_roots(&roots, true)
+    collect_from(&accounts::account_dirs(), &mut index())
 }
 
-fn collect_from_roots(roots: &[PathBuf], persist: bool) -> ClaudeUsage {
-    let cutoff = Utc::now().timestamp() - 30 * 86400;
-    let min_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400);
-    let candidates = jsonl_files(roots, min_mtime);
-    let mut cache: Cache = if persist {
-        crate::history_cache::load("claude", CACHE_VERSION)
-    } else {
-        Cache::default()
-    };
-    let stats = crate::history_cache::rescan(&mut cache.files, &candidates, cutoff, append_file);
-
-    let mut usage = ClaudeUsage {
-        available: cache.files.values().any(|record| !record.events.is_empty()),
-        history_health: DataHealth {
-            source: DataSource::LocalLogs,
-            fetched_at: Some(Utc::now().timestamp()),
-            attempted_at: Some(Utc::now().timestamp()),
-            files_scanned: stats.scanned,
-            files_cached: stats.cached,
-            files_skipped: stats.skipped,
-            ..Default::default()
-        },
+fn collect_from(roots: &[PathBuf], index: &mut Index<Sessions>) -> ClaudeUsage {
+    let calendar = value::Calendar::now();
+    let stats = index.scan(logs(roots), calendar.start());
+    let ids: Vec<_> = roots.iter().map(|dir| accounts::id_of(dir)).collect();
+    let mut history = value::add_up(Provider::Claude, index.records(), &ids, &calendar);
+    history.history_health = index.health(&stats);
+    ClaudeUsage {
+        available: history.month.tokens > 0,
+        history,
         ..Default::default()
-    };
-    let today = today_str();
-    let mut seen_events = HashSet::new();
-    let mut per_day: BTreeMap<String, (u64, f64)> = BTreeMap::new();
-    let mut per_model: BTreeMap<String, (u64, f64, EstimateConfidence)> = BTreeMap::new();
-    let mut confidence = EstimateConfidence::High;
-    let mut unknown_models = BTreeSet::new();
-    let mut projects = crate::util::ProjectTally::default();
-
-    let events = cache
-        .files
-        .values()
-        .flat_map(|record| record.events.iter().map(move |event| (record.cwd.as_deref(), event)));
-    for (cwd, event) in events {
-        if event.ts < cutoff {
-            continue;
-        }
-        if !event.identity.is_empty() && !seen_events.insert(event.identity.clone()) {
-            continue;
-        }
-        let tokens = event.input + event.output + event.cache_write + event.cache_read;
-        let priced = pricing::claude_value(
-            &event.model,
-            event.input,
-            event.output,
-            event.cache_write,
-            event.cache_read,
-        );
-        confidence = confidence.max(priced.confidence);
-        if let Some(model) = priced.unknown_model {
-            unknown_models.insert(model);
-        }
-        let date = DateTime::<Utc>::from_timestamp(event.ts, 0)
-            .map(|date| date.with_timezone(&Local).format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-        let day = per_day.entry(date.clone()).or_insert((0, 0.0));
-        day.0 += tokens;
-        day.1 += priced.cost;
-        usage.tokens_30d += tokens;
-        usage.cost_30d += priced.cost;
-        usage.token_breakdown.input += event.input;
-        usage.token_breakdown.output += event.output;
-        usage.token_breakdown.cache_creation += event.cache_write;
-        usage.token_breakdown.cache_read += event.cache_read;
-        let model =
-            per_model
-                .entry(event.model.clone())
-                .or_insert((0, 0.0, EstimateConfidence::High));
-        model.0 += tokens;
-        model.1 += priced.cost;
-        model.2 = model.2.max(priced.confidence);
-        projects.add(cwd, date == today, tokens, priced.cost);
-        if date == today {
-            usage.tokens_today += tokens;
-            usage.cost_today += priced.cost;
-        }
     }
-
-    usage.daily = crate::util::fill_daily(&per_day, 30);
-    usage.projects = projects.finish();
-    usage.models = per_model
-        .into_iter()
-        .map(|(model, (tokens, value, confidence))| ModelUsage {
-            model,
-            tokens,
-            value,
-            confidence: pricing::reported_confidence(confidence),
-        })
-        .collect();
-    usage.estimate = pricing::metadata(confidence, unknown_models);
-    if persist && stats.changed {
-        if let Err(error) = crate::history_cache::save("claude", CACHE_VERSION, &cache) {
-            usage.history_health.error_kind = Some("cache_write".to_string());
-            usage.history_health.error_message =
-                Some(format!("Could not save scan cache: {error}"));
-        }
-    }
-    usage
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::{copy_fixture_dated, days_ago_utc};
     use std::fs;
     use std::path::Path;
 
+    /// A stand-in for some account folders, gone when the test is.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("ai-usage-claude-{}", uuid::Uuid::new_v4())))
+        }
+
+        fn log(&self, account: &str, name: &str) -> PathBuf {
+            let path = self.0.join(account).join("projects").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            path
+        }
+
+        fn collect(&self, accounts: &[&str]) -> ClaudeUsage {
+            let roots: Vec<_> = accounts.iter().map(|name| self.0.join(name)).collect();
+            collect_from(&roots, &mut Index::in_memory())
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn reply(id: &str, usage: &str) -> String {
+        let day = days_ago_utc(0);
+        format!(
+            r#"{{"type":"assistant","timestamp":"{day}T00:00:01Z","cwd":"C:\\code\\app","requestId":"req","message":{{"id":"{id}","model":"claude-opus-5-5","usage":{usage}}}}}"#
+        ) + "\n"
+    }
+
     #[test]
-    fn fixture_scans_and_preserves_separate_cache_categories() {
-        let root = std::env::temp_dir().join(format!("ai-usage-claude-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        // Re-dated on the way in: the assertions below read a 30-day window, so
-        // the fixture's own date has to stay inside it.
-        crate::util::copy_fixture_dated(
+    fn a_log_is_read_with_its_kinds_of_tokens_apart() {
+        let home = Home::new();
+        // Re-dated on the way in: only the last thirty days are counted, so the
+        // fixture's own date has to stay among them.
+        copy_fixture_dated(
             Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/claude_assistant.jsonl"
             )),
-            &root.join("fixture.jsonl"),
+            &home.log(".claude", "session/subagents/fixture.jsonl"),
             &[("2026-07-15", 1)],
         );
-        let usage = collect_from_roots(std::slice::from_ref(&root), false);
-        assert_eq!(usage.tokens_30d, 1_000);
-        assert_eq!(usage.token_breakdown.cache_creation, 200);
-        assert_eq!(usage.token_breakdown.cache_read, 300);
-        assert_eq!(usage.history_health.files_scanned, 1);
-        let _ = fs::remove_dir_all(root);
+        let usage = home.collect(&[".claude"]);
+        assert!(usage.available);
+        assert_eq!(usage.history.month.tokens, 1_000);
+        assert_eq!(usage.history.month.kinds.cache_write.tokens, 200);
+        assert_eq!(usage.history.month.kinds.cache_read.tokens, 300);
+        assert_eq!(usage.history.history_health.files_scanned, 1);
+    }
+
+    /// Claude Code keeps most of what it caches for an hour, at 1.6 times what
+    /// five minutes costs.
+    #[test]
+    fn cache_writes_are_priced_by_how_long_they_last() {
+        let home = Home::new();
+        let used = r#"{"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_5m_input_tokens":250000,"ephemeral_1h_input_tokens":750000}}"#;
+        fs::write(home.log(".claude", "a.jsonl"), reply("one", used)).unwrap();
+        let usage = home.collect(&[".claude"]);
+        let wrote = usage.history.month.kinds.cache_write;
+        assert_eq!(wrote.tokens, 1_000_000);
+        assert!((wrote.cost - (0.25 * 5.0 + 0.75 * 8.0)).abs() < 1e-9);
+    }
+
+    /// One reply is logged once per part of it, and the whole session again when
+    /// it is resumed, sometimes from another account's folder.
+    #[test]
+    fn a_reply_counts_once_and_under_the_account_it_was_made_with() {
+        let home = Home::new();
+        let used = r#"{"input_tokens":10,"output_tokens":5}"#;
+        let twice = reply("one", used) + &reply("one", used);
+        let first = home.log(".claude", "a.jsonl");
+        fs::write(&first, &twice).unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(first)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        fs::write(
+            home.log(".claude-work", "b.jsonl"),
+            twice + &reply("two", used),
+        )
+        .unwrap();
+        let usage = home.collect(&[".claude", ".claude-work"]);
+        assert_eq!(usage.history.month.tokens, 30);
+        let split: Vec<_> = usage
+            .history
+            .month
+            .accounts
+            .iter()
+            .map(|a| (a.id.as_str(), a.tokens))
+            .collect();
+        let id = |name: &str| accounts::id_of(&home.0.join(name));
+        assert_eq!(split, [(&*id(".claude"), 15), (&*id(".claude-work"), 15)]);
+        assert_eq!(usage.history.month.projects[0].name, "app");
+    }
+
+    #[test]
+    fn fast_replies_are_a_model_of_their_own() {
+        let home = Home::new();
+        let body = reply("one", r#"{"output_tokens":1000000,"speed":"standard"}"#)
+            + &reply("two", r#"{"output_tokens":1000000,"speed":"fast"}"#);
+        fs::write(home.log(".claude", "a.jsonl"), body).unwrap();
+        let models = home.collect(&[".claude"]).history.month.models;
+        let costs: Vec<_> = models.iter().map(|m| (m.model.as_str(), m.cost)).collect();
+        assert_eq!(
+            costs,
+            [("claude-opus-5-5-fast", 40.0), ("claude-opus-5-5", 20.0)]
+        );
+    }
+
+    /// The format is Claude Code's own and changes without notice. A line that
+    /// makes no sense costs that line, never the ones after it.
+    #[test]
+    fn odd_lines_are_passed_over() {
+        let home = Home::new();
+        let mut body = b"not json, \"usage\"\n\xff\xfe \"usage\"\n".to_vec();
+        for line in [
+            r#"{"type":"assistant","message":"usage","usage":{}}"#,
+            r#"{"type":"user","message":{"usage":{"input_tokens":7}},"timestamp":"2026-07-15T00:00:01Z"}"#,
+            r#"{"type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":7}},"timestamp":5}"#,
+        ] {
+            body.extend(line.bytes().chain(*b"\n"));
+        }
+        body.extend(
+            reply(
+                "one",
+                r#"{"input_tokens":null,"output_tokens":5,"speed":3}"#,
+            )
+            .bytes(),
+        );
+        fs::write(home.log(".claude", "a.jsonl"), body).unwrap();
+        assert_eq!(home.collect(&[".claude"]).history.month.tokens, 5);
+    }
+
+    #[test]
+    fn nothing_to_read_is_nothing_to_show() {
+        let usage = Home::new().collect(&[".claude"]);
+        assert!(!usage.available);
+        assert_eq!(usage.history.daily.len(), 30);
     }
 }

@@ -25,6 +25,7 @@ dirs = "6"
 walkdir = "2"
 ureq = { version = "2", features = ["json"] }
 notify = "6"
+memchr = "2"
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
 

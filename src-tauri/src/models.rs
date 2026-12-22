@@ -41,22 +41,63 @@ pub struct EstimateMetadata {
     pub unknown_models: Vec<String>,
 }
 
+/// What the local logs say one CLI used, and what that would have cost at API
+/// prices.
 #[derive(Serialize, Clone, Default)]
-pub struct TokenBreakdown {
-    pub input: u64,
-    pub cached_input: u64,
-    pub output: u64,
-    pub reasoning_output: u64,
-    pub cache_creation: u64,
-    pub cache_read: u64,
+pub struct History {
+    /// The last thirty days, oldest first, idle ones included.
+    pub daily: Vec<DayBucket>,
+    /// Each of these is the last so many days of `daily`, broken down.
+    pub today: Period,
+    pub week: Period,
+    pub month: Period,
+    pub estimate: EstimateMetadata,
+    pub history_health: DataHealth,
+}
+
+/// What some number of days came to and where it went. Rows are dearest first,
+/// and only there if anything was used.
+#[derive(Serialize, Clone, Default)]
+pub struct Period {
+    pub cost: f64,
+    pub tokens: u64,
+    pub kinds: TokenKinds,
+    pub models: Vec<ModelUsage>,
+    pub projects: Vec<ProjectUsage>,
+    /// By Claude account. Codex has only the one.
+    pub accounts: Vec<AccountUsage>,
+}
+
+/// Tokens by what they are billed as. The kinds don't overlap, so they add up to
+/// the period's total for either provider.
+#[derive(Serialize, Clone, Copy, Default)]
+pub struct TokenKinds {
+    pub input: KindUsage,
+    pub cache_write: KindUsage,
+    pub cache_read: KindUsage,
+    pub output: KindUsage,
+}
+
+#[derive(Serialize, Clone, Copy, Default)]
+pub struct KindUsage {
+    pub tokens: u64,
+    pub cost: f64,
 }
 
 #[derive(Serialize, Clone, Default)]
 pub struct ModelUsage {
     pub model: String,
     pub tokens: u64,
-    pub value: f64,
+    pub cost: f64,
     pub confidence: EstimateConfidence,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct AccountUsage {
+    /// The account's config directory, which is its id everywhere else too.
+    pub id: String,
+    pub tokens: u64,
+    pub cost: f64,
 }
 
 /// A single rate-limit gauge (e.g. the rolling 5h window or the weekly window).
@@ -92,21 +133,18 @@ pub struct QuotaWindow {
     pub gauge: Gauge,
 }
 
-/// API-equivalent value from one working directory, read from the `cwd` the
-/// CLIs log with every session. Sessions whose directory wasn't logged are
-/// grouped under an empty `path`.
+/// One working directory's part, read from the `cwd` the CLIs log with every
+/// session. Sessions whose directory wasn't logged share an empty `path`.
 #[derive(Serialize, Clone, Default)]
 pub struct ProjectUsage {
     /// The directory's last component, for display.
     pub name: String,
     pub path: String,
-    pub cost_today: f64,
-    pub tokens_today: u64,
-    pub cost_30d: f64,
-    pub tokens_30d: u64,
+    pub tokens: u64,
+    pub cost: f64,
 }
 
-/// One day of aggregated usage, used for the little bar chart.
+/// One local calendar day.
 #[derive(Serialize, Clone)]
 pub struct DayBucket {
     pub date: String, // YYYY-MM-DD
@@ -152,18 +190,9 @@ pub struct CodexUsage {
     pub quotas: Vec<QuotaWindow>,
     pub credits: Option<f64>,
     pub updated_at: Option<i64>,
-    pub cost_today: f64,
-    pub tokens_today: u64,
-    pub cost_30d: f64,
-    pub tokens_30d: u64,
-    pub daily: Vec<DayBucket>,
-    pub token_breakdown: TokenBreakdown,
-    pub models: Vec<ModelUsage>,
-    /// Value per working directory, most expensive over 30 days first.
-    pub projects: Vec<ProjectUsage>,
-    pub estimate: EstimateMetadata,
+    #[serde(flatten)]
+    pub history: History,
     pub health: DataHealth,
-    pub history_health: DataHealth,
     /// Reset credits, when the live endpoint was reachable.
     pub resets: Option<CodexResets>,
 }
@@ -199,9 +228,8 @@ pub struct ClaudeResets {
     pub next_expires_in: Option<String>,
 }
 
-/// Live rate-limit windows for one Claude account. Cost/token history is not
-/// represented here: the local logs carry no account identifier, so that data
-/// stays machine-wide on `ClaudeUsage`.
+/// Live rate-limit windows for one Claude account. What the logs say was used is
+/// on `ClaudeUsage`, for all accounts together and split between them.
 #[derive(Serialize, Clone, Default)]
 pub struct ClaudeAccountUsage {
     /// Stable account identity and key: its config directory path.
@@ -241,18 +269,9 @@ pub struct ClaudeUsage {
     /// Per-account live gauges. One entry per known account; empty for a
     /// single-account, logs-only state.
     pub accounts: Vec<ClaudeAccountUsage>,
-    pub cost_today: f64,
-    pub tokens_today: u64,
-    pub cost_30d: f64,
-    pub tokens_30d: u64,
-    pub daily: Vec<DayBucket>,
-    pub token_breakdown: TokenBreakdown,
-    pub models: Vec<ModelUsage>,
-    /// Value per working directory, most expensive over 30 days first.
-    pub projects: Vec<ProjectUsage>,
-    pub estimate: EstimateMetadata,
+    #[serde(flatten)]
+    pub history: History,
     pub health: DataHealth,
-    pub history_health: DataHealth,
 }
 
 #[derive(Serialize, Clone, Default)]
