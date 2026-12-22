@@ -3,11 +3,19 @@
 A Windows system-tray app that shows Claude and Codex quota usage, reset times,
 and an API-equivalent value estimate in a compact popover.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.webp">
+  <img src="docs/panel-light.webp" width="784" alt="The Overview, and beside it the Codex tab with one meter opened onto its chart">
+</picture>
+
+The numbers in these pictures are invented; they come from
+[the demo](#the-panel-in-a-browser).
+
 - **Overview** — both providers at a glance and today's combined API value.
-  When something is low, a **Runs out first** card at the top names the window
-  most likely to stop you, says when its pace runs it out, and offers a banked
-  reset when there is one. From four accounts up (or always, or never — Settings
-  → Display) the cards give way to one row per account, worst first.
+  When something is low, a strip at the top names the window most likely to stop
+  you and says when, points to another account that still has room, and offers a
+  banked reset when there is one. From four accounts up (or always, or never —
+  Settings → Display) the cards give way to one row per account, worst first.
 - **Codex** — live quota windows, plan and credit details, reset credits, and
   model-aware local token history. Accounts with **Luna Reserve** — the
   separately metered GPT-5.6 Luna allowance Codex opens once the regular limit
@@ -20,64 +28,74 @@ and an API-equivalent value estimate in a compact popover.
   limit) show how many are left and when the next one expires, with a
   **Use reset** button that claims one the same way Claude Code and T3 Code
   do. Settings → Alerts can announce new resets and expiring ones.
-- **Windows** — a timeline of every quota window: bar length is the window's
-  span, the fill is what was spent inside it, and a notch marks now, so a fill
-  running ahead of the notch means the allowance is going faster than the
-  window refills it. **Today** is an hour axis where five-hour windows are
-  full-size bars — finished ones dim, the live one bright, the next dashed.
-  **Week** and **2 weeks** start on the day the earliest window in view opened,
-  so a weekly bar shows both where it began and where it resets, with the window
-  after it dashed alongside. Week sizes itself to the windows you are currently
-  in rather than to a literal seven days, which could not hold a seven-day
-  window and its start at once. `⤢` widens the panel to a full-width version
-  that stays open until you close it.
+- **Windows** — [a timeline](#the-timeline) of every quota window, past, live
+  and next, for today, the week or two weeks.
 - **Settings** — split into Alerts, Display, Widget, Accounts and Advanced
   (data sources and About), one section at a time.
 - **Credits** — a dedicated screen (opened from the violet meter on any tab)
   with each account's usage-credit spend, monthly cap, and whether "use
   credits past plan limits" is switched on, plus the Codex credit balance.
 
-Every time-based meter carries a **pace line**: a hairline marking how far
-through its window the clock is, drawn in the same direction the bar runs. Fill
-short of the line means the allowance is going faster than the window refills
-it. Usage credits have a cap but no clock, so they never show one. Turn it off
-in Settings → Display.
+## Reading a meter
 
-**Burn rate** (Settings → Display, off by default) shows how fast each window
-is being used up right now. A chip next to the reset time gives the speed — `››
-14%/h` — measured over the **How far back** reach from the recorded window
-history, and its arrows compare that speed with the fastest pace that still
-lasts until the reset: `›` comfortable, `››` close, `›››` runs out first. Where
-the "runs out" forecast averages the whole window so far, the burn rate follows
-the recent stretch, so it reacts as soon as you speed up or stop. It stays
-blank until the record covers at least five minutes; a window that opened
-within that reach counts from 0% at its start, so a fresh session gets a speed
-as soon as it is five minutes old.
+A meter is a line of words over a thin rail. The rail carries everything that
+is measured and the words stay clear of it, so no mark is ever drawn across a
+number.
 
-**Run-out projection** (Settings → Display, its own switch) shades how much
-more of each bar goes before the reset at that same speed: a dimmed stretch
-from the fill edge, underlined in grey when some will be left, amber when it is
-close, and red when the window runs out first — the shading then reaches the
-empty end. Until it is set, it follows Burn rate.
+The level drains as the allowance is spent. **Settings → Display → Fill up as
+you use** turns that round, on the taskbar widget as well.
 
-**Live motion** (Settings → Display, off by default, separate from Burn rate)
-animates the meters at their estimated speed. Between refreshes each bar keeps
-moving at its recent speed — never past empty or the reset — and the next
-refresh puts it back on the real figure. A soft glow sweeps along every bar in
-the direction it is moving, quicker the harder that window is being spent, so
-the fastest-burning window stands out even though a bar itself moves well
-under a pixel a minute. Idle and used-up windows stay still, and the glow is
-left out when Windows is set to reduce motion.
+**Pace mark** — a notch marking how far through its window the clock is, drawn
+in the same direction the bar runs. A level that is further along than the notch
+is going faster than the window refills it. Usage credits have a cap but no
+clock, so they never show one. Turn it off in Settings → Display.
+
+**Click a meter** to see how it got there: the level since the window opened,
+against a dashed line for an even pace and a dotted one for where its average
+pace leads. Underneath are the things worth knowing in words: when it runs out
+or what will be left over, how much you can use and still last until the reset,
+what it has been doing lately (for a weekly window, today against yesterday),
+and how the windows before it ended. Point at the chart, or use the arrow keys,
+to read it at any moment. The line comes from the app's own
+[record](#recorded-quota-windows), and is drawn faint across stretches when the
+app wasn't running, where only its two ends are known.
+
+Four more marks are off until you want them. Settings → Display shows each one
+on a sample meter as you switch it.
+
+**Recent usage** is a violet band at the end of the level for what went over the
+last while. **How far back** sets the reach, from 15 minutes to 3 hours, for
+this and for the marks below.
+
+**Burn rate** puts a speed beside the reset time — `›› 14%/h` — measured over
+that reach. Its arrows compare the speed with the fastest pace that still lasts
+until the reset: `›` comfortable, `››` close, `›››` runs out first. Where the
+"out by" forecast averages the whole window so far, the burn rate follows the
+recent stretch, so it reacts as soon as you speed up or stop. It stays blank
+until the record covers at least five minutes; a window that opened within that
+reach counts from 0% at its start, so a fresh session gets a speed as soon as it
+is five minutes old.
+
+**Run-out projection** stripes the part of the bar that goes before the reset at
+that same speed. When the window runs out first, the stripes reach the end.
+Until it is set, it follows Burn rate.
+
+**Live motion** animates the meters at their estimated speed. Between refreshes
+each bar keeps moving at its recent speed — never past empty or the reset — and
+the next refresh puts it back on the real figure. A soft glow sweeps along every
+bar in the direction it is moving, quicker the harder that window is being
+spent, so the fastest-burning window stands out even though a bar itself moves
+well under a pixel a minute. Idle and used-up windows stay still, and the glow
+is left out when Windows is set to reduce motion.
 
 ## Meter states and the tray icon
 
 Meters read in tiers, each with a word as well as a colour: **low** (amber)
-from 80% used, **runs out** (red) once the window's average pace so far would
-empty it before it resets, **almost out** (red) past 95%, and **used up** — a
-striped track whose headline is when it comes back. A meter that will run out
-early also gets an *Out by 4:52 pm, 18 min before reset* line under it. The
-forecast waits until a tenth of the window (and at least ten minutes) has gone
-by and the window is half spent, so an energetic first hour isn't flagged.
+from 80% used, **out by** and a time (red) once the window's average pace so far
+would empty it before it resets, **almost out** (red) past 95%, and **used up**,
+a striped rail with when it comes back. The forecast waits until a tenth of the
+window (and at least ten minutes) has gone by and the window is half spent, so
+an energetic first hour isn't flagged.
 
 The rule lives in `src-tauri/src/forecast.rs` and `src/shared.js`, tested
 against the same cases, because the tray icon and the panel have to agree:
@@ -95,6 +113,32 @@ against the same cases, because the tray icon and the panel have to agree:
   Settings, switches for the taskbar widget and limit alerts, Refresh, Check
   for updates and Quit.
 
+## The timeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/timeline-dark.webp">
+  <img src="docs/timeline-light.webp" width="940" alt="The widened timeline on Today: session windows as boxes, weekly ones as hourly bars">
+</picture>
+
+A box is one quota window, from when it opened to when it resets. The rail along
+its bottom is how much was used, and the notch on it marks now, so a rail
+running ahead of the notch means the allowance is going faster than the window
+refills it. Finished windows are dim, the live one is bright, and the next ones
+are dashed.
+
+- **Today** is an hour axis. A weekly window runs off both edges of it, so its
+  row shows what went in each hour instead.
+- **Week** and **2 weeks** start on the day the earliest window in view opened,
+  so a weekly box shows both where it began and where it resets, with the window
+  after it dashed alongside. Week sizes itself to the windows you are currently
+  in rather than to a literal seven days, which could not hold a seven-day
+  window and its start at once. Five-hour windows are left to Today.
+- `⤢` widens the panel to the version above, which stays open until you close
+  it.
+
+Everything here counts what was *used*, whichever way the meters run: there is
+nothing left of a window that is over.
+
 ## What the numbers mean
 
 Quota gauges come from the providers' authenticated usage endpoints. The app
@@ -102,25 +146,45 @@ discovers every returned quota window instead of assuming that only five-hour
 and weekly limits exist. Model- or surface-specific windows are labeled and can
 be shown or hidden in the popover.
 
-The currency figure is labeled **API-equivalent usage value** deliberately. It
-applies public API list prices to tokens found in local logs; it is not a bill,
-subscription charge, or claim about the provider's internal cost. Cached input
-is treated as a subset of input rather than counted twice.
+The currency figure is labeled **API value** deliberately. It applies public API
+list prices to tokens found in local logs; it is not a bill, subscription
+charge, or claim about the provider's internal cost.
 
-Each estimate includes a confidence level:
+The value card on each provider tab adds it up for today, the last 7 days and
+the last 30, in your own calendar days. Picking one of the three lights the days
+it is the sum of, and ranks where they went: by project, by model, by account
+when there are several, or by kind of token.
+
+Each request is priced the way the provider would bill it:
+
+- Cached input is never counted twice, and pays the cached rate.
+- Cache writes are charged by how long they last. Claude Code keeps most of what
+  it caches for an hour, at 1.6 times the price of five minutes.
+- Some models charge more once a prompt passes a certain size, cached parts
+  included, and then for the whole request.
+- Fast mode costs a multiple of the standard rate, so it is listed as a model of
+  its own: *Opus 5.5 Fast*.
+
+Each model's price has a confidence level:
 
 - **High** — the model has an exact current catalog entry (a dated snapshot
   such as `claude-haiku-4-5-20251001` counts as its model's entry).
-- **Medium** — a documented model-family price was used.
-- **Low** — the model was unknown and the conservative fallback was used, or
-  the catalog is past its review date.
+- **Medium** — it was priced as a relative: a variant such as `gpt-5.5-codex`,
+  or the nearest version of the same family.
+- **Low** — there was nothing to go by and the provider's fallback model was
+  used, or the catalog is past its review date.
+
+A total is as sure as what most of it rests on. It takes a lower level once
+guessed prices are behind more than 5% of the month's cost or of its tokens, and
+the card then says so beside its title. The ⓘ there always names the models that
+were priced at the fallback, however little they came to.
 
 Pricing is intentionally a small, manually reviewed catalog at
-[`src-tauri/src/pricing_catalog.json`](src-tauri/src/pricing_catalog.json).
-Release 1 does not fetch pricing automatically. If the catalog becomes stale,
-the app keeps using its last-known-good values and visibly lowers confidence.
-Update the catalog version, review dates, sources, and rate cards together when
-provider pricing changes.
+[`src-tauri/src/pricing_catalog.json`](src-tauri/src/pricing_catalog.json). It
+is never fetched, so a figure can't change unless the app does. If the catalog
+becomes stale, the app keeps using its last-known-good values and visibly lowers
+confidence. Update the catalog version, review dates, sources, and rate cards
+together when provider pricing changes.
 
 ## Where the data comes from
 
@@ -137,46 +201,52 @@ provider pricing changes.
   `CODEX_HOME/sessions/**/rollout-*.jsonl` and
   `CODEX_HOME/archived_sessions/**/rollout-*.jsonl`. If `CODEX_HOME` is unset,
   `~/.codex` is used. Usage is attributed to each event's timestamp, not the
-  directory date.
+  directory date. When the live endpoint can't be reached, the last limits these
+  logs saw are shown instead, marked *logs only*.
 - **Claude history** comes from `~/.claude/projects/**/*.jsonl` (and the
-  equivalent directory for each configured Claude account).
+  equivalent directory for each configured Claude account). A resumed session
+  starts its log with a copy of the messages before it; each of those counts
+  once, with the older log.
 - **Value by project** comes from the working directory both CLIs log with
-  each session (`cwd`). The value card on each provider tab lists today's most
-  expensive folders, or the month's before anything has been used today.
-- **Data health** is an expandable row in Settings → Advanced. It identifies
-  live API, in-memory cache, local-log, and unavailable results; shows
-  freshness, scan counts, errors, and pricing review metadata; and can copy a
-  sanitized diagnostic summary.
+  each session (`cwd`).
+- **Where the numbers come from**, in Settings → Advanced, has a row for each of
+  these. It identifies live API, in-memory cache, local-log, and unavailable
+  results; opens onto freshness, file counts, errors, and pricing review
+  metadata; and can copy a sanitized diagnostic summary.
 
 Live endpoint failures do not silently masquerade as current data. A recent
 in-memory result may be shown with its age and the failed attempt, while local
 history remains separately identified.
 
-## Incremental history cache
+## The history index
 
-History scans maintain versioned, provider-separated indexes in the Windows
-configuration directory:
+The logs of a busy month run to gigabytes, of which a few numbers per message
+matter. The app reads each file once, keeps those numbers in memory, and from
+then on reads only newly appended, complete JSONL records. Files changed in
+place or truncated are read again. Only the last month is kept: log files
+untouched for 31 days are skipped, and events older than 30 days are dropped, so
+the index doesn't grow with every session ever recorded.
+
+A copy is saved in the Windows configuration directory, so that a restart
+doesn't read everything again:
 
 ```text
 %APPDATA%\AI Usage Tray\codex-history-cache.json
 %APPDATA%\AI Usage Tray\claude-history-cache.json
 ```
 
-The scanner reuses unchanged files and reads only newly appended, complete
-JSONL records. Files changed in place or truncated are rescanned. Only the last
-month is kept: log files untouched for 31 days are skipped, and events older
-than 30 days are dropped from the index, so it doesn't grow with every session
-ever recorded. Cache writes
-use atomic replacement, and an unreadable or older cache version is ignored and
-rebuilt. The cache stores token facts rather than currency totals, so a pricing
-catalog update reprices history without forcing a log rescan. Each file's
-record also keeps the session's working directory; adding that bumped both
-cache versions, so the first launch after updating rescans the last month once.
+An old copy only costs reading what was logged since, so it is written every
+fifteen minutes at most while there is something new, after reading 64 MB, and
+as the app quits. Writes use atomic replacement, and an unreadable copy or one
+from another version is ignored and rebuilt; the first launch after an update
+that changed the format reads the last month once. The index stores token facts
+rather than currency totals, so a pricing catalog update reprices history
+without reading the logs again.
 
-To rebuild the indexes, expand either local-history Data health row and choose
-**Clear scan cache**. This removes only the two derived cache files; source
-logs, credentials, settings, and provider data are untouched. The subsequent
-refresh rebuilds them.
+To build it again, open either *value* row under Settings → Advanced → Where the
+numbers come from and choose **Rebuild from the logs**. This removes only the
+two derived files; source logs, credentials, settings, and provider data are
+untouched.
 
 ## Recorded quota windows
 
@@ -194,10 +264,10 @@ every fifteen minutes, occurrences older than fifteen days are dropped, and
 recording does not depend on the notification settings.
 
 Nothing is back-filled. A window that closed before the app was watching stays
-absent rather than being drawn as idle: the day view draws those stretches
-hollow and says how far back the record goes. Unlike the log indexes this
-cannot be rebuilt, which is why
-**Settings → Advanced → Data sources → Quota window history** reports how much exists
+absent rather than being drawn as idle: the timeline leaves those stretches
+blank and, for the record's first three days, says how far back it goes. Unlike
+the log indexes this cannot be rebuilt, which is why **Settings → Advanced →
+Where the numbers come from → Quota window history** reports how much exists
 before offering to clear it.
 
 ## Showing and hiding accounts
@@ -212,14 +282,15 @@ alone, its quota windows keep being recorded, and turning it back on restores
 everything at once. Removing a folder (`✕`) is still the way to forget it.
 
 A hidden account disappears from the Overview, the provider tabs, the Windows
-timeline and the Credits screen, and its spend drops out of the Overview's
-"today" figure. A provider with no visible accounts left loses its tab
-entirely — an empty Codex screen is worse than no Codex screen — and standing on
-that tab when it goes moves you to Overview. Settings always lists everything,
-which is what keeps the switch reachable.
+timeline and the Credits screen. A provider with no visible accounts left loses
+its tab entirely — an empty Codex screen is worse than no Codex screen — and its
+part of the Overview's total; standing on that tab when it goes moves you to
+Overview. Settings always lists everything, which is what keeps the switch
+reachable.
 
-Because the local Claude logs carry no account id, the cost and token history is
-machine-wide: hiding one of several Claude accounts leaves those figures whole.
+The cost and token history covers the whole machine, so hiding only one of
+several Claude accounts leaves those figures whole. The value card's
+**Accounts** split says how much of them each folder is.
 
 The choice is stored in
 
@@ -235,9 +306,23 @@ that file was written shows up by default instead of arriving invisible.
 An optional always-visible strip of per-account meters, off by default and
 switched on in Settings → Widget, or from the tray menu.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/widget-dark.webp">
+  <img src="docs/widget-light.webp" width="834" alt="The widget at its default width, wider with percentages, and with two sessions used up">
+</picture>
+
 - One cell per account — Codex first, then Claude — with the account name set
   inside its own bar, the pace mark from the panel's meters, and a dimmer weekly
-  bar tucked underneath. Colour is the only thing naming the provider.
+  bar tucked underneath. Colour names the provider until a window is low
+  (amber), or running out or used up (red), by the same rule as the panel's
+  meters and the tray icon.
+- The bars run the way the panel's do, draining or filling up, and change over
+  with them.
+- Once every cell has the room, each shows its percentage beside the name: all
+  of them or none, since a number missing from one bar would read as a fault. A
+  used-up bar shows how long until it's back instead, whatever the width.
+- Settings → Widget → **Recent usage** adds the panel's violet band for what went
+  lately. It is off by default.
 - Accounts are flowed across two rows, `ceil(n/2)` on top. With one Codex and
   two Claude accounts the first Claude moves up beside the Codex and the second
   spans the row below, so every cell keeps a roughly equal share of the width.
@@ -257,10 +342,10 @@ switched on in Settings → Widget, or from the tray menu.
 - An account whose plan reports only one window (Codex meters weekly only on
   some plans) draws that single bar filling the row, rather than a real bar over
   an empty one.
-- Names are measured against the cell they have to fit. Too wide and a leading
-  `claude-`/`codex-` token is dropped first — the cell's colour already says
-  which provider it is — then the first word, then the initial. Widening the
-  widget brings longer names back.
+- Names are measured against the cell they have to fit. One that is too wide
+  loses a leading `claude-`/`codex-` first, being the part that says least, then
+  shrinks to its first word, then to an initial. Widening the widget brings
+  longer names back.
 - Clicking it toggles the panel, exactly as the tray icon does. It never takes
   focus (`WS_EX_NOACTIVATE`), stays out of Alt-Tab, and hides itself while a
   fullscreen window owns the monitor.
@@ -269,7 +354,7 @@ switched on in Settings → Widget, or from the tray menu.
   dragging the right edge spends the tray gap so the left one holds still. A
   grip disappears once that side is against the end of the bar. Both position
   and size are remembered. Settings has a width stepper, switches for the pace
-  marks and the weekly bar, and a Reset for position and size.
+  marks, the weekly bars and the percentages, and a Reset for position and size.
 - Which accounts get a cell is its own choice, separate from the panel's — see
   [Showing and hiding accounts](#showing-and-hiding-accounts). With every
   account switched off the widget stays on the bar as a dim placeholder, so it
@@ -310,13 +395,17 @@ stays as the reference for the geometry.
   read alongside other windows.
 - Right-click the tray icon for the menu described under
   [Meter states and the tray icon](#meter-states-and-the-tray-icon).
-- Esc backs out one step: an open confirm, the Credits screen, the expanded
-  timeline, then the panel itself. The tabs take arrow keys, and every card
-  and meter that opens something can be reached with Tab.
+- Esc backs out one step: an open edit or confirm, an opened meter, the Credits
+  screen, the expanded timeline, then the panel itself.
+- `1` to `5` switch tabs, as do the arrow keys on the tabs themselves. `F5` or
+  `Ctrl+R` refreshes and `Ctrl+,` opens Settings. Every card and meter that
+  opens something can be reached with Tab, and tooltips open for the keyboard as
+  well as the pointer.
 - The panel follows the Windows light or dark app setting, as the widget does.
-- On first launch a card on the Overview offers the three things that are off
-  by default: the taskbar widget, limit alerts and starting with Windows.
-- The panel refreshes when opened and every 60 seconds while visible.
+- On first launch a card on the Overview offers the taskbar widget and limit
+  alerts, which are off by default and easy to miss.
+- The panel refreshes when opened and every 60 seconds while visible. Closing it
+  hides its page as well, so a closed panel draws nothing and refreshes nothing.
 - A lightweight background refresh runs every five minutes even while the
   panel is hidden — every two while the taskbar widget is on — so the widget,
   the Windows timeline and notifications all see usage from other devices.
@@ -363,6 +452,36 @@ npm install
 npm run tauri dev
 ```
 
+### Beside the installed app
+
+A build of your own uses the same settings and indexes as the installed app, and
+races it to refresh the CLIs' logins. `AI_USAGE_HOME` keeps the two apart:
+
+```powershell
+$env:AI_USAGE_HOME = "$env:TEMP\ai-usage-home"
+npm run tauri dev
+```
+
+That folder then stands in for your home directory: the app's own files go in it,
+and the CLIs' `.claude` and `.codex` are looked for in it. Copy in the logs you
+want to see, and leave the credentials out. The app also leaves the machine alone
+while it is set: it doesn't start on login or look for updates by itself.
+
+### The panel in a browser
+
+```powershell
+npm run dev
+```
+
+serves the panel at <http://localhost:1420/> and the widget at
+<http://localhost:1420/widget.html>, for any browser, with a stand-in for the
+Rust side and invented numbers behind them. `?scene=` picks a situation: `busy`
+(the default), `calm`, `out`, `spent`, `many`, `offline`, `empty`, `first-run`
+or `failing`. `?glass=1` previews the acrylic. It is all in `dev/demo.js`, which
+only the dev server loads, so none of it reaches a build.
+
+### Icons
+
 Icons are checked in under `src-tauri/icons/`. To regenerate them:
 
 ```powershell
@@ -389,15 +508,21 @@ npm test
 
 The Rust suite includes sanitized provider-contract fixtures, pricing and
 cached-input accounting, dynamic scoped quotas, provenance fallback behavior,
-active and archived Codex history, event-date attribution, unchanged and
-append-only scan paths, and atomic cache replacement.
+active and archived Codex history, local calendar days, atomic file replacement,
+and logs that are unchanged, appended to, rewritten, half-written or still open
+in the program writing them.
 
-`npm test` covers the helpers both windows share, and checks the command
-permissions: each window may only call the app commands its file in
-`src-tauri/capabilities/` grants, and a command left out of `src-tauri/build.rs`
-or a window's capability would otherwise only fail at runtime. Adding a
-command means adding it to `generate_handler!`, to `COMMANDS` in `build.rs`,
-and to the capability of each window that calls it.
+`npm test` covers the wording, the meters, the chart, the timeline, the value
+card and the widget's cells, none of which need a window. It also draws every
+screen in every scene of the demo, looking for gaps in the text, unclosed tags
+and buttons that nothing answers, and puts the code that updates the page
+through random changes.
+
+It checks the command permissions too: each window may only call the app
+commands its file in `src-tauri/capabilities/` grants, and a command left out of
+`src-tauri/build.rs` or a window's capability would otherwise only fail at
+runtime. Adding a command means adding it to `generate_handler!`, to `COMMANDS`
+in `build.rs`, and to the capability of each window that calls it.
 
 CI (`.github/workflows/ci.yml`) runs both suites, a frontend build and clippy
 on every push and pull request.
