@@ -560,10 +560,12 @@
     clear_history_cache: () => wait(300),
 
     // ---- the window ----
-    fit_window_height: ({ height }) => sizeTo(380, Math.min(640, Math.max(420, Math.round(height)))),
-    set_panel_expanded: ({ expanded }) => (expanded ? sizeTo(940, 580) : sizeTo(380, 580)),
+    fit_window_height: ({ height }) =>
+      sizeTo(window.__DEMO__.width, Math.min(760, Math.max(360, Math.round(height)))),
+    set_panel_expanded: ({ expanded }) => sizeTo(expanded ? 940 : 380, 580),
     glass_enabled: () => params.has("glass"),
     open_panel: () => {},
+    hide_panel: () => {},
 
     // ---- alerts ----
     get_notification_settings: () => notifications,
@@ -696,9 +698,6 @@
         listeners.get(name).add(handler);
         return () => listeners.get(name).delete(handler);
       },
-    },
-    window: {
-      getCurrentWindow: () => ({ isVisible: async () => true, hide: async () => {} }),
     },
   };
 

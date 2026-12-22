@@ -829,11 +829,11 @@ pub fn apply(app: &tauri::AppHandle) {
     // Hidden whenever there is nowhere sensible to put it, not just when it is
     // switched off.
     if enabled && position(app) == Placement::Ok {
-        let _ = window.show();
+        crate::set_shown(&window, true);
         apply_native_styles(&window);
         reassert_topmost(&window);
     } else {
-        let _ = window.hide();
+        crate::set_shown(&window, false);
     }
 }
 
@@ -857,19 +857,14 @@ pub fn start_ticker(app: tauri::AppHandle) {
             continue;
         };
         // Checked before placement so a covered screen costs one scan, not a
-        // reposition as well.
-        if monitor_is_covered(&app) {
-            let _ = window.hide();
-            continue;
+        // reposition as well. A vertical or auto-hidden taskbar means there is
+        // nowhere to sit, so the widget stays hidden until that changes.
+        let fits = !monitor_is_covered(&app) && position(&app) == Placement::Ok;
+        if window.is_visible().unwrap_or(false) != fits {
+            crate::set_shown(&window, fits);
         }
-        // A vertical or auto-hidden taskbar means there is nowhere to sit, so
-        // the widget stays hidden until that changes.
-        if position(&app) != Placement::Ok {
-            let _ = window.hide();
+        if !fits {
             continue;
-        }
-        if !window.is_visible().unwrap_or(false) {
-            let _ = window.show();
         }
         apply_native_styles(&window);
         reassert_topmost(&window);

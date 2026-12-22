@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, LogicalSize, Manager, PhysicalPosition, Size, WindowEvent,
+    Emitter, Manager, PhysicalPosition, WindowEvent,
 };
 
 /// Timestamp of the last auto-hide caused by losing focus. Used to tell
@@ -44,95 +44,209 @@ struct Glass(AtomicBool);
 /// the app alive in the tray).
 struct Quitting(AtomicBool);
 
-/// True while the timeline is showing its wide layout. The panel is a popover
-/// everywhere else, so this flag is what suspends the popover behaviours:
-/// auto-hide on blur and the height auto-fit that owns the compact width.
-struct Expanded(AtomicBool);
+/// How the panel is laid out right now.
+struct Panel(Mutex<Layout>);
+
+struct Layout {
+    /// As tall as what is in it last asked to be, in logical pixels.
+    height: f64,
+    /// While the timeline has the panel wide: where the popover's left edge was,
+    /// to go back to. Being wide also suspends hiding when the focus leaves.
+    wide_from: Option<i32>,
+}
+
+impl Panel {
+    /// Never held across a call to the window, which may have to wait for a
+    /// thread that is waiting for this.
+    fn layout(&self) -> std::sync::MutexGuard<'_, Layout> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn is_wide(&self) -> bool {
+        self.layout().wide_from.is_some()
+    }
+}
 
 #[tauri::command]
 fn glass_enabled(state: tauri::State<'_, Glass>) -> bool {
     state.0.load(Ordering::Relaxed)
 }
 
-/// Compact popover width. Also the width the panel returns to when the
-/// timeline collapses.
+/// The popover's width, and the timeline's when it is opened out. Heights follow
+/// the content between these limits. All in logical pixels, and all given way to
+/// on a screen without the room.
 const WIDTH: f64 = 380.0;
-/// Preferred size of the expanded timeline, before the work area clamps it.
-const EXPANDED_WIDTH: f64 = 940.0;
-const EXPANDED_HEIGHT: f64 = 580.0;
+const WIDE_WIDTH: f64 = 940.0;
+const MIN_HEIGHT: f64 = 360.0;
+const MAX_HEIGHT: f64 = 760.0;
+/// Air between the panel and the taskbar or the edges of the screen, which is
+/// what Windows' own flyouts leave.
+const MARGIN: f64 = 12.0;
 
-#[tauri::command]
-fn fit_window_height(
-    window: tauri::WebviewWindow,
-    expanded: tauri::State<'_, Expanded>,
-    height: f64,
-) {
-    const MIN_HEIGHT: f64 = 420.0;
-    const MAX_HEIGHT: f64 = 640.0;
-
-    // The expanded timeline sets its own size; letting the content fit run
-    // would immediately snap the panel back to popover width.
-    if expanded.0.load(Ordering::Relaxed) {
-        return;
-    }
-
-    let next_height = height.clamp(MIN_HEIGHT, MAX_HEIGHT).round();
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let old_size = window.outer_size().ok();
-    let old_pos = window.outer_position().ok();
-    let old_height = old_size.map(|s| s.height as f64 / scale);
-
-    let _ = window.set_size(Size::Logical(LogicalSize::new(WIDTH, next_height)));
-
-    if let (Some(pos), Some(old_height)) = (old_pos, old_height) {
-        let delta = ((old_height - next_height) * scale).round() as i32;
-        if delta != 0 {
-            let _ = window.set_position(PhysicalPosition::new(pos.x, pos.y + delta));
-        }
-    }
+/// A window's place in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
 }
 
-/// Grow the panel to the timeline's wide layout, or put it back. The expanded
-/// size is clamped to the monitor's work area, and `position_window` then pulls
-/// the wider panel back inside it — a popover anchored near the tray would
-/// otherwise hang off the screen edge once it triples in width.
-#[tauri::command]
-fn set_panel_expanded(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, Expanded>,
-    expanded: bool,
-) {
-    if state.0.swap(expanded, Ordering::Relaxed) == expanded {
-        return;
-    }
-    if !expanded {
-        // Height is left to the frontend's next fit_window_height call, which
-        // knows how tall the compact content actually is.
-        let _ = window.set_size(Size::Logical(LogicalSize::new(WIDTH, EXPANDED_HEIGHT)));
-        position_window(&window, None);
-        return;
-    }
+/// The part of a screen the panel may cover: the work area less the margin.
+#[derive(Clone, Copy)]
+struct Room {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    scale: f64,
+}
 
-    let (mut width, mut height) = (EXPANDED_WIDTH, EXPANDED_HEIGHT);
-    if let Ok(Some(monitor)) = window.current_monitor() {
+impl Room {
+    fn on(monitor: &tauri::Monitor) -> Self {
         let scale = monitor.scale_factor();
         let area = monitor.work_area();
-        width = width.min(area.size.width as f64 / scale - 24.0);
-        height = height.min(area.size.height as f64 / scale - 24.0);
+        let margin = (MARGIN * scale).round() as i32;
+        Self {
+            left: area.position.x + margin,
+            top: area.position.y + margin,
+            right: area.position.x + area.size.width as i32 - margin,
+            bottom: area.position.y + area.size.height as i32 - margin,
+            scale,
+        }
     }
-    let _ = window.set_size(Size::Logical(LogicalSize::new(width, height)));
-    position_window(&window, None);
+
+    /// A logical size in pixels, or as much of it as there is room for.
+    fn size(&self, width: f64, height: f64) -> (i32, i32) {
+        let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
+        (
+            ((width * self.scale).round() as i32).min(self.right - self.left),
+            ((height * self.scale).round() as i32).min(self.bottom - self.top),
+        )
+    }
+
+    /// The nearest place that lies wholly inside.
+    fn hold(&self, place: Place) -> Place {
+        Place {
+            x: place.x.min(self.right - place.width).max(self.left),
+            y: place.y.min(self.bottom - place.height).max(self.top),
+            ..place
+        }
+    }
+
+    /// Over a click on the taskbar, or in the corner by the clock without one.
+    fn open_at(&self, click: Option<(i32, i32)>, (width, height): (i32, i32)) -> Place {
+        let (x, y) = click.map_or((self.right, self.bottom), |(x, y)| (x - width / 2, y - height));
+        self.hold(Place { x, y, width, height })
+    }
+
+    /// The same panel at another size. The edge it sits against holds still, so
+    /// over a taskbar at the bottom it grows upwards, and under one at the top
+    /// it grows down.
+    fn resized(&self, from: Place, (width, height): (i32, i32), x: i32) -> Place {
+        let below = self.bottom - (from.y + from.height);
+        let hangs = from.y - self.top < below;
+        let y = if hangs { from.y } else { from.y + from.height - height };
+        self.hold(Place { x, y, width, height })
+    }
 }
 
-/// Drop the expanded layout when the panel goes away, so the next tray click
+fn place_of(window: &tauri::WebviewWindow) -> Option<Place> {
+    let (at, size) = (window.outer_position().ok()?, window.outer_size().ok()?);
+    Some(Place {
+        x: at.x,
+        y: at.y,
+        width: size.width as i32,
+        height: size.height as i32,
+    })
+}
+
+/// Move and size a window in one go. As two steps, both are seen: the panel
+/// grows down over the taskbar and then jumps up.
+fn put(window: &tauri::WebviewWindow, place: Place) {
+    if place_of(window) == Some(place) {
+        return;
+    }
+    let Place { x, y, width, height } = place;
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        };
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+        unsafe {
+            SetWindowPos(hwnd.0 as _, std::ptr::null_mut(), x, y, width, height, flags);
+        }
+        return;
+    }
+    let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height as u32));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+/// Give the panel this width and its content's height, where it is.
+fn relayout(window: &tauri::WebviewWindow, width: f64, x: impl Fn(Place, i32) -> i32) {
+    let height = window.state::<Panel>().layout().height;
+    let (Some(from), Ok(Some(monitor))) = (place_of(window), window.current_monitor()) else {
+        return;
+    };
+    let room = Room::on(&monitor);
+    let size = room.size(width, height);
+    put(window, room.resized(from, size, x(from, size.0)));
+}
+
+/// The page asks for this whenever what it shows changes height.
+#[tauri::command]
+fn fit_window_height(window: tauri::WebviewWindow, panel: tauri::State<'_, Panel>, height: f64) {
+    if !height.is_finite() {
+        return;
+    }
+    panel.layout().height = height;
+    let width = if panel.is_wide() { WIDE_WIDTH } else { WIDTH };
+    relayout(&window, width, |from, _| from.x);
+}
+
+/// Open the panel out for the timeline's wide layout, or put it back where it
+/// was. The page follows up with the height it turns out to need.
+#[tauri::command]
+fn set_panel_expanded(window: tauri::WebviewWindow, panel: tauri::State<'_, Panel>, expanded: bool) {
+    if panel.is_wide() == expanded {
+        return;
+    }
+    let from = place_of(&window).map_or(0, |place| place.x);
+    let back = std::mem::replace(&mut panel.layout().wide_from, expanded.then_some(from));
+    if expanded {
+        // It is usually by the right edge of the screen, so that side stays.
+        relayout(&window, WIDE_WIDTH, |from, width| from.x + from.width - width);
+    } else {
+        relayout(&window, WIDTH, |from, _| back.unwrap_or(from.x));
+    }
+}
+
+/// Drop the wide layout when the panel goes away, so the next click on the tray
 /// opens the familiar popover rather than a full-width window.
 fn collapse_panel(app: &tauri::AppHandle) {
-    if !app.state::<Expanded>().0.swap(false, Ordering::Relaxed) {
+    if app.state::<Panel>().layout().wide_from.take().is_none() {
         return;
     }
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_size(Size::Logical(LogicalSize::new(WIDTH, EXPANDED_HEIGHT)));
+        relayout(&window, WIDTH, |from, _| from.x);
         let _ = window.emit("collapse", ());
+    }
+}
+
+/// Show or hide a window together with the page in it.
+///
+/// Nothing tells a page that its window was hidden. Left at that, it carries on
+/// as if someone were looking: drawing its animations, and fetching new numbers
+/// every minute. It is hiding the web view itself that sets `document.hidden`.
+pub(crate) fn set_shown(window: &tauri::WebviewWindow, shown: bool) {
+    let page: &tauri::Webview = window.as_ref();
+    if shown {
+        let _ = page.show();
+        let _ = window.show();
+    } else {
+        let _ = window.hide();
+        let _ = page.hide();
     }
 }
 
@@ -511,37 +625,24 @@ fn clear_window_history() -> Result<(), String> {
     windows_history::clear().map_err(|error| error.to_string())
 }
 
-/// Place the popover near the tray click, or at the bottom-right of the
-/// current monitor when no click position is known. The panel is always
-/// clamped into the monitor's work area (the screen minus the taskbar), so a
-/// click on a pinned tray icon makes it rest on the taskbar edge instead of
-/// covering it — and a top/side taskbar is handled by the same clamp.
+/// Place the popover over the click that opened it, or in the corner by the
+/// clock when there was none. It is always kept inside the work area, so a click
+/// on the taskbar rests it just above the bar, and a bar along the top or a side
+/// needs nothing of its own.
 fn position_window(window: &tauri::WebviewWindow, click: Option<PhysicalPosition<f64>>) {
-    let size = match window.outer_size() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
     let monitor = click
         .and_then(|p| window.monitor_from_point(p.x, p.y).ok().flatten())
         .or_else(|| window.current_monitor().ok().flatten());
     let Some(monitor) = monitor else { return };
-
-    let wa = monitor.work_area();
-    let (wax, way) = (wa.position.x, wa.position.y);
-    let (waw, wah) = (wa.size.width as i32, wa.size.height as i32);
-    let margin = 12i32;
-    let (w, h) = (size.width as i32, size.height as i32);
-
-    let (mut x, mut y) = match click {
-        // Centered above the tray icon.
-        Some(p) => (p.x as i32 - w / 2, p.y as i32 - h - margin),
-        None => (wax + waw - w - margin, way + wah - h - margin),
-    };
-
-    // Clamp into the work area; never overlap the taskbar.
-    x = x.clamp(wax, (wax + waw - w).max(wax));
-    y = y.clamp(way, (way + wah - h).max(way));
-    let _ = window.set_position(PhysicalPosition::new(x, y));
+    let room = Room::on(&monitor);
+    // Crossing to a screen with another scale resizes the window by itself, so
+    // that has to be over with before it is given its size.
+    if window.scale_factor().is_ok_and(|scale| scale != room.scale) {
+        let _ = window.set_position(PhysicalPosition::new(room.left, room.top));
+    }
+    let height = window.state::<Panel>().layout().height;
+    let click = click.map(|p| (p.x as i32, p.y as i32));
+    put(window, room.open_at(click, room.size(WIDTH, height)));
 }
 
 fn toggle_window(app: &tauri::AppHandle, click: Option<PhysicalPosition<f64>>) {
@@ -549,8 +650,8 @@ fn toggle_window(app: &tauri::AppHandle, click: Option<PhysicalPosition<f64>>) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
+        set_shown(&window, false);
         collapse_panel(app);
-        let _ = window.hide();
         return;
     }
     // If this same click just blurred (and therefore hid) the panel, the user
@@ -581,7 +682,7 @@ fn reveal_panel(
     click: Option<PhysicalPosition<f64>>,
 ) {
     position_window(window, click);
-    let _ = window.show();
+    set_shown(window, true);
     let _ = window.set_focus();
     // Fresh numbers every time the panel opens.
     let _ = window.emit("refresh", ());
@@ -599,7 +700,17 @@ fn reveal_panel(
 /// clicking the widget.
 #[tauri::command]
 fn open_panel(app: tauri::AppHandle) {
-    toggle_window(&app, None);
+    // Over the widget, as it would be over the tray icon.
+    let widget = app.get_webview_window("widget").as_ref().and_then(place_of);
+    let click = widget.map(|w| PhysicalPosition::new((w.x + w.width / 2) as f64, w.y as f64));
+    toggle_window(&app, click);
+}
+
+/// Close the panel from inside, for Esc. It has no title bar to do it from.
+#[tauri::command]
+fn hide_panel(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    set_shown(&window, false);
+    collapse_panel(&app);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -627,7 +738,10 @@ pub fn run() {
         .manage(HideGuard(Mutex::new(None)))
         .manage(Glass(AtomicBool::new(false)))
         .manage(Quitting(AtomicBool::new(false)))
-        .manage(Expanded(AtomicBool::new(false)))
+        .manage(Panel(Mutex::new(Layout {
+            height: MAX_HEIGHT,
+            wide_from: None,
+        })))
         .manage(widget::WidgetState::load())
         .manage(visibility::VisibilityState::load())
         .manage(tray::TrayState::load())
@@ -655,6 +769,7 @@ pub fn run() {
             check_for_updates_now,
             install_update,
             open_panel,
+            hide_panel,
             startup::get_start_on_login,
             startup::set_start_on_login,
             tray::get_tray_settings,
@@ -766,6 +881,8 @@ pub fn run() {
 
             // Hide when the popover loses focus, like a native menu-bar panel.
             if let Some(window) = app.get_webview_window("main") {
+                // The window starts out hidden, and its page should know.
+                set_shown(&window, false);
                 // Glassy backdrop: acrylic blur tinted to the theme. If the OS
                 // refuses, the frontend keeps its solid background instead.
                 let glassy = apply_glass(&window, window.theme().ok());
@@ -785,13 +902,13 @@ pub fn run() {
                         }
                     }
                     if let WindowEvent::Focused(false) = event {
-                        // The expanded timeline is meant to be read alongside
+                        // The wide timeline is meant to be read alongside
                         // other windows, so it stays put until it's closed.
-                        if handle.state::<Expanded>().0.load(Ordering::Relaxed) {
+                        if handle.state::<Panel>().is_wide() {
                             return;
                         }
                         *handle.state::<HideGuard>().0.lock().unwrap() = Some(Instant::now());
-                        let _ = w.hide();
+                        set_shown(&w, false);
                     }
                 });
             }
@@ -834,4 +951,55 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1920x1080 screen with a 48 pixel taskbar along the bottom.
+    const ROOM: Room = Room { left: 12, top: 12, right: 1908, bottom: 1020, scale: 1.0 };
+    const SIZE: (i32, i32) = (380, 600);
+
+    #[test]
+    fn the_panel_opens_over_the_click_and_clear_of_the_taskbar() {
+        let place = ROOM.open_at(Some((1500, 1056)), SIZE);
+        assert_eq!(place, Place { x: 1310, y: 420, width: 380, height: 600 });
+        // Too near the edge to be centred, and no click at all.
+        assert_eq!(ROOM.open_at(Some((1890, 1056)), SIZE).x, 1528);
+        assert_eq!(ROOM.open_at(None, SIZE), Place { x: 1528, ..place });
+        // A taskbar along the top: it hangs below instead.
+        let below = Room { top: 60, bottom: 1068, ..ROOM };
+        assert_eq!(below.open_at(Some((1500, 24)), SIZE).y, 60);
+    }
+
+    #[test]
+    fn a_change_of_height_leaves_the_edge_by_the_taskbar_alone() {
+        let place = ROOM.open_at(Some((1500, 1056)), SIZE);
+        for height in [400, 700] {
+            let next = ROOM.resized(place, (380, height), place.x);
+            assert_eq!((next.x, next.y + next.height), (1310, 1020));
+        }
+        let below = Room { top: 60, bottom: 1068, ..ROOM };
+        let place = below.open_at(Some((1500, 24)), SIZE);
+        assert_eq!(below.resized(place, (380, 700), place.x).y, 60);
+    }
+
+    #[test]
+    fn opening_out_keeps_to_the_screen() {
+        let place = ROOM.open_at(Some((1500, 1056)), SIZE);
+        // Wider by its left side, and all of it still on screen.
+        let wide = ROOM.resized(place, (940, 600), place.x + place.width - 940);
+        assert_eq!((wide.x, wide.x + wide.width), (750, 1690));
+        assert_eq!(ROOM.resized(place, (940, 600), -200).x, 12);
+    }
+
+    #[test]
+    fn sizes_are_limited_by_the_design_and_then_by_the_screen() {
+        assert_eq!(ROOM.size(WIDTH, 100.0), (380, 360));
+        assert_eq!(ROOM.size(WIDTH, 5000.0), (380, 760));
+        let laptop = Room { right: 1354, bottom: 708, scale: 1.25, ..ROOM };
+        assert_eq!(laptop.size(WIDTH, 760.0), (475, 696));
+        assert_eq!(laptop.size(WIDE_WIDTH, 400.0), (1175, 500));
+    }
 }

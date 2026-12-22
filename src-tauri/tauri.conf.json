@@ -24,7 +24,7 @@
         "skipTaskbar": true,
         "visible": false,
         "shadow": false,
-        "focus": true
+        "focus": false
       },
       {
         "label": "widget",

@@ -306,7 +306,7 @@ function motionAttrs(rate, usedPercent, g) {
 // Moves every animated bar to where it has probably got to by now. The fill's
 // own width transition smooths each step.
 function tickMotion() {
-  if (!meterMotion) return;
+  if (!meterMotion || document.hidden) return;
   const now = Date.now();
   document.querySelectorAll(".bgauge[data-motion]").forEach((el) => {
     const reset = Number(el.dataset.reset) || Infinity;
@@ -3790,7 +3790,7 @@ document.addEventListener("keydown", (event) => {
   } else if (panelExpanded) {
     setPanelExpanded(false);
   } else {
-    window.__TAURI__.window.getCurrentWindow().hide().catch(() => {});
+    invoke("hide_panel").catch(() => {});
   }
 });
 // From the tray menu: "Settings…" and "Use a reset" open the panel on the
@@ -3846,20 +3846,11 @@ invoke("glass_enabled")
     if (g) document.documentElement.classList.add("glass");
   })
   .catch(() => {});
-// Refresh as soon as the panel is shown again.
-document.addEventListener("visibilitychange", () => {
+// Refresh every minute while the panel is open; Rust asks for one each time it
+// shows it. A hidden panel skips the tick: the background poll in Rust keeps the
+// numbers moving for the widget and alerts.
+setInterval(() => {
   if (!document.hidden) refresh();
-});
-// ...and every minute while it stays open. A hidden panel skips the tick; the
-// background poll in Rust keeps the numbers moving for the widget and alerts.
-//
-// Asks the window, not `document.hidden`: WebView2 keeps reporting the page as
-// visible after the panel's window is hidden, so that check would run a full
-// collection — and a usage call per Claude account — every minute, forever.
-setInterval(async () => {
-  try {
-    if (await window.__TAURI__.window.getCurrentWindow().isVisible()) refresh();
-  } catch (_) {}
 }, 60_000);
 loadNotificationSettings();
 loadAccountVisibility();
