@@ -720,7 +720,9 @@ struct Scan {
     covered: bool,
 }
 
-/// True when some window covers the widget's monitor edge to edge.
+/// What one window, met on the way down the z-order, says about `monitor`:
+/// covered if it fills the screen, not covered if it is that screen's taskbar,
+/// and nothing otherwise. The first answer is the right one.
 ///
 /// Deliberately not "is the foreground window fullscreen": focus and coverage
 /// are different questions, and asking the wrong one is wrong in both
@@ -729,9 +731,29 @@ struct Scan {
 /// though it is no longer foreground — while a game on one screen must not
 /// blank the widget on another.
 ///
+/// Size alone isn't enough either. A fullscreen virtual machine keeps its size
+/// when another window is brought up in front of it, and Windows puts the
+/// taskbar back on top. The widget belongs wherever the taskbar can be seen.
+///
 /// Coverage is measured against the *whole* monitor, including the strip the
 /// taskbar occupies, which is what separates a fullscreen window from a merely
 /// maximised one.
+///
+/// `window` is left, top, right, bottom; `monitor` is x, y, width, height.
+#[cfg(windows)]
+fn settles_cover(taskbar: bool, window: Rect, monitor: Rect) -> Option<bool> {
+    let (left, top, right, bottom) = window;
+    let (mx, my, mw, mh) = monitor;
+    if taskbar {
+        // Each screen has its own. The middle says which this one is on.
+        let (x, y) = (left + (right - left) / 2, top + (bottom - top) / 2);
+        let here = x >= mx && x < mx + mw && y >= my && y < my + mh;
+        return here.then_some(false);
+    }
+    (left <= mx && top <= my && right >= mx + mw && bottom >= my + mh).then_some(true)
+}
+
+/// Goes from the top window down and stops at the first that settles it.
 #[cfg(windows)]
 unsafe extern "system" fn scan_window(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -754,16 +776,16 @@ unsafe extern "system" fn scan_window(
     if pid == scan.own_pid {
         return 1;
     }
-    // The desktop and the taskbar cover the screen by definition.
+    let mut taskbar = false;
     let mut class = [0u16; 64];
     let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
     if n > 0 {
         let name = String::from_utf16_lossy(&class[..n as usize]);
-        if matches!(
-            name.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
-            return 1;
+        match name.as_str() {
+            // The desktop covers the screen by definition.
+            "Progman" | "WorkerW" => return 1,
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => taskbar = true,
+            _ => {}
         }
     }
     // UWP keeps invisible ghost windows around at full size; they are cloaked.
@@ -788,12 +810,13 @@ unsafe extern "system" fn scan_window(
     if GetWindowRect(hwnd, &mut r) == 0 {
         return 1;
     }
-    let (mx, my, mw, mh) = scan.rect;
-    if r.left <= mx && r.top <= my && r.right >= mx + mw && r.bottom >= my + mh {
-        scan.covered = true;
-        return 0; // found one; stop enumerating
+    match settles_cover(taskbar, (r.left, r.top, r.right, r.bottom), scan.rect) {
+        Some(covered) => {
+            scan.covered = covered;
+            0 // settled; stop enumerating
+        }
+        None => 1,
     }
-    1
 }
 
 #[cfg(windows)]
@@ -1171,6 +1194,28 @@ pub fn reset_widget_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fullscreen_window_only_counts_while_it_is_over_the_taskbar() {
+        const SCREEN: Rect = (0, 0, 2880, 1800);
+        const SECOND: Rect = (2880, 0, 1920, 1080);
+        let bar = (true, (0, 1704, 2880, 1800));
+        let second_bar = (true, (2880, 1032, 4800, 1080));
+        let full = (false, (0, 0, 2880, 1800));
+        let maximised = (false, (-13, -13, 2893, 1717));
+        // Windows from the top down.
+        let covered = |windows: &[(bool, Rect)], screen: Rect| {
+            windows.iter().find_map(|&(bar, r)| settles_cover(bar, r, screen)).unwrap_or(false)
+        };
+        assert!(covered(&[full, maximised, bar], SCREEN));
+        // Something else brought up in front, and the taskbar with it.
+        assert!(!covered(&[bar, maximised, full], SCREEN));
+        assert!(!covered(&[maximised, bar], SCREEN));
+        // The other screen's taskbar has no say, nor does what covers this one.
+        assert!(covered(&[second_bar, full, bar], SCREEN));
+        assert!(!covered(&[full, second_bar], SECOND));
+    }
 
     #[test]
     fn widget_is_off_until_asked_for() {

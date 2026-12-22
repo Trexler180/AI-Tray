@@ -352,7 +352,7 @@ switched on in Settings → Widget, or from the tray menu.
   *work*. Widening the widget brings longer names back.
 - Clicking it toggles the panel, exactly as the tray icon does. It never takes
   focus (`WS_EX_NOACTIVATE`), stays out of Alt-Tab, and hides itself while a
-  fullscreen window owns the monitor.
+  fullscreen window is over the taskbar.
 - Drag it along the taskbar to move it, or drag either side edge to resize
   (72–420 px). Dragging the left edge holds the right one against the tray;
   dragging the right edge spends the tray gap so the left one holds still. A
