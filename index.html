@@ -7,15 +7,19 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
+    <!-- The head and the tabs hold still and the screen scrolls between them.
+         #screen is as tall as what's in it, which is what the window is sized
+         by (see fitWindow in main.js). -->
     <div id="app" class="panel">
-      <main id="content" class="content" role="tabpanel">
-        <div class="loading">Loading usage…</div>
+      <header id="head" class="head"></header>
+      <main id="content" class="content" role="tabpanel" aria-label="Usage" tabindex="-1">
+        <div id="screen"></div>
       </main>
 
       <!-- Drawn icons throughout: text glyphs render at a different weight and
            baseline in every font, so they never lined up with the SVG ones. -->
       <nav class="tabs" id="tabs" role="tablist" aria-label="Panel">
-        <button class="tab active" role="tab" aria-selected="true" data-tab="overview">
+        <button type="button" class="tab" role="tab" aria-selected="true" data-tab="overview">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
                stroke-width="2" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
@@ -25,7 +29,7 @@
           </svg>
           Overview
         </button>
-        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="codex">
+        <button type="button" class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="codex">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
                stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="8.5" />
@@ -33,15 +37,15 @@
           </svg>
           Codex
         </button>
-        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="claude">
+        <button type="button" class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="claude">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
                stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4" />
           </svg>
           Claude
         </button>
-        <button class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="windows"
-                title="Quota windows">
+        <button type="button" class="tab" role="tab" aria-selected="false" tabindex="-1" data-tab="windows"
+                data-tip="Quota windows&#10;Every limit laid out in time">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
                stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />
@@ -49,8 +53,8 @@
           </svg>
           Windows
         </button>
-        <button class="tab gear" role="tab" aria-selected="false" tabindex="-1" data-tab="settings"
-                title="Settings" aria-label="Settings">
+        <button type="button" class="tab gear" role="tab" aria-selected="false" tabindex="-1" data-tab="settings"
+                data-tip="Settings&#10;Ctrl+," aria-label="Settings">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor"
                stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
