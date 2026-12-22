@@ -48,9 +48,18 @@ function commandsNamedIn(files, commands) {
   return commands.filter((command) => literals.has(command));
 }
 
+// Everything a window loads, found by following its imports, so that moving
+// code into a file of its own can't take it out of these checks.
+function loadedBy(entry, files = new Set()) {
+  if (files.has(entry)) return files;
+  files.add(entry);
+  for (const [, name] of read(entry).matchAll(/from "\.\/([\w-]+\.js)"/g)) loadedBy(`src/${name}`, files);
+  return files;
+}
+
 const WINDOWS = [
-  { capability: "default", files: ["src/main.js", "src/shared.js"] },
-  { capability: "widget", files: ["src/widget.js", "src/shared.js"] },
+  { capability: "default", files: [...loadedBy("src/main.js")] },
+  { capability: "widget", files: [...loadedBy("src/widget.js")] },
 ];
 
 test("build.rs lists exactly the commands lib.rs registers", () => {

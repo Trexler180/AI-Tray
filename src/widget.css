@@ -1,29 +1,73 @@
-/* Taskbar widget — balanced-flow cells.
-   Ported from design/taskbar-flowed-cells-mockups.html (treatment 01), using
-   the same tokens as src/styles.css so both windows stay one design. */
+/* The taskbar widget. The hues are the panel's (styles.css), so both windows stay
+   one design. Colour comes in pairs, --a and --b being the two ends of a fill,
+   and --ink is what reads on top of it. */
 
 :root {
-  --codex: #2dd4bf;
-  --claude: #f0a36a;
-  --danger: #ef6b6b;
-  /* Recent-usage band. Held apart from the provider colours and from --danger
-     so it stays legible on top of any of them. */
-  --recent: #9380ec;
-  /* Resolved against the taskbar, not the page: the widget sits on the bar, so
-     it takes the bar's light/dark treatment rather than the app's. */
-  --w-track: rgba(255, 255, 255, 0.17);
-  --w-hover: rgba(255, 255, 255, 0.08);
-  --w-on: #f2f5f9;
-  --w-halo: rgba(0, 0, 0, 0.55);
+  --codex-a: #14ab9f;
+  --codex-b: #3be0cb;
+  --claude-a: #e0813f;
+  --claude-b: #ffb27a;
+  --low-a: #d3932d;
+  --low-b: #ffd382;
+  --crit-a: #e8525c;
+  --crit-b: #ff8a90;
+  /* Recent usage: the one saturated hue no bar is made of. */
+  --lately: #9d86ff;
+  /* Resolved against the taskbar and not a page: the widget sits on the bar, so
+     it takes the bar's light or dark. */
+  --track: rgba(255, 255, 255, 0.15);
+  --low-track: rgba(255, 200, 110, 0.24);
+  --crit-track: rgba(255, 110, 120, 0.3);
+  --hover: rgba(255, 255, 255, 0.08);
+  --text: #f2f5f9;
+  --ink: #071412;
+  --stripe: rgba(255, 128, 136, 0.42);
+  --stripe-2: rgba(255, 128, 136, 0.2);
 }
 /* Windows exposes the taskbar's own light/dark setting as the app theme. */
 @media (prefers-color-scheme: light) {
   :root {
-    --w-track: rgba(0, 0, 0, 0.16);
-    --w-hover: rgba(0, 0, 0, 0.06);
-    --w-on: #14171b;
-    --w-halo: rgba(255, 255, 255, 0.65);
+    --codex-a: #0a7a6f;
+    --codex-b: #0c8a7d;
+    --claude-a: #b9551a;
+    --claude-b: #c9642a;
+    --low-a: #97600f;
+    --low-b: #a46b14;
+    --crit-a: #b82a35;
+    --crit-b: #cc3a45;
+    --lately: #7d66ee;
+    --track: rgba(15, 25, 45, 0.14);
+    --low-track: rgba(190, 120, 20, 0.24);
+    --crit-track: rgba(200, 40, 52, 0.22);
+    --hover: rgba(15, 25, 45, 0.06);
+    --text: #171b22;
+    --ink: #ffffff;
+    --stripe: rgba(200, 40, 52, 0.34);
+    --stripe-2: rgba(200, 40, 52, 0.16);
   }
+}
+.codex {
+  --a: var(--codex-a);
+  --b: var(--codex-b);
+}
+.claude {
+  --a: var(--claude-a);
+  --b: var(--claude-b);
+}
+/* A tier takes over from the provider's colour, by the same rule as the panel's
+   meters and the tray icon. The empty part takes a tint of it as well: on a bar
+   that drains, the colour would otherwise shrink to nothing just as it starts
+   to matter. */
+.low {
+  --a: var(--low-a);
+  --b: var(--low-b);
+  --track: var(--low-track);
+}
+.crit,
+.out {
+  --a: var(--crit-a);
+  --b: var(--crit-b);
+  --track: var(--crit-track);
 }
 
 * {
@@ -35,7 +79,7 @@ html,
 body {
   height: 100%;
   background: transparent;
-  font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
   cursor: default;
@@ -60,7 +104,7 @@ body {
   transition: background 0.15s;
 }
 .w:hover {
-  background: var(--w-hover);
+  background: var(--hover);
 }
 
 /* Transparent to layout, so the grid stays a direct flex child of .w and keeps
@@ -101,61 +145,61 @@ body {
   gap: 1px;
   min-height: 0;
 }
+/* The level is one registered property, so the fill and the edge of the name's
+   second ink move as one when it changes. */
+@property --f {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 0%;
+}
 .cell {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
-  border-radius: 2px;
-  background: var(--w-track);
+  border-radius: 3px;
+  background: var(--track);
   overflow: hidden;
+  transition: --f 0.6s cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 .cell > u {
   position: absolute;
   inset: 0 auto 0 0;
-  width: calc(var(--p) * 1%);
-  background: var(--c);
+  width: var(--f);
+  background: linear-gradient(90deg, var(--a), var(--b));
 }
-.cell.hot > u {
-  background: var(--danger);
-}
-/* Used up: striped instead of solid, with the time until it's back as its
-   label (set in widget.js). */
+/* Used up. There is no level left to draw, so the whole bar says it, with the
+   time until it's back where the figure was. */
 .cell.out {
-  background: repeating-linear-gradient(
-    135deg,
-    rgba(239, 107, 107, 0.55) 0 3px,
-    rgba(239, 107, 107, 0.25) 3px 6px
-  );
+  background: repeating-linear-gradient(135deg, var(--stripe) 0 3px, var(--stripe-2) 3px 6px);
 }
-/* Recent-usage band: what this window burned over the last stretch, filled
-   violet against the fill edge — matching the panel's meters, and for the same
-   reason: it is the hue neither provider colour uses, and it holds up against
-   the red a cell turns past 90% without needing a second shade for it. */
+.cell.out > u,
+.cell.out > .on {
+  display: none;
+}
+/* What went lately, along the bottom edge at the end of the level: clear of the
+   name, and leaving the bar its own colour. The floor grows into the bar and
+   not past its end, since these are ~50px wide, where 1% is half a pixel. */
 .cell > s {
   position: absolute;
-  top: 0;
+  top: 78%;
   bottom: 0;
-  /* Pinned to the fill edge and grown leftwards, so the minimum width below
-     extends it back into the bar rather than out past the level it measures
-     from. These bars are ~50px wide, where a 1% band is half a pixel. */
-  right: calc((100 - var(--p)) * 1%);
-  width: calc(var(--r) * 1%);
   min-width: 2px;
-  background: var(--recent);
-  box-shadow: 0 0 0 0.5px var(--w-halo);
+  background: var(--lately);
 }
-/* Pace mark: how far through the window the clock is. */
+/* Where an even pace would be by now: a notch in from each edge, so the name
+   runs between them and never has a line through it. */
 .cell > i {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: calc(var(--t) * 1%);
-  width: 1px;
-  background: var(--w-on);
-  opacity: 0.62;
+  width: 1.5px;
+  margin-left: -0.75px;
+  color: var(--text);
+  background: linear-gradient(currentColor 0 22%, transparent 22% 78%, currentColor 78%);
 }
-/* The account name, set inside its own bar. Halo in the opposite colour so it
-   holds up over both the fill and the empty track. */
+.cell > i.on {
+  color: var(--ink);
+}
 .cell > b {
   position: absolute;
   inset: 0;
@@ -163,33 +207,45 @@ body {
   align-items: center;
   justify-content: center;
   /* Set from widget.js, which also measures against it to decide whether a
-     name fits — one value, so the two can't disagree. */
-  font-size: var(--label-px, 7px);
-  font-weight: 800;
-  letter-spacing: 0.2px;
+     name fits: one value, so the two can't disagree. */
+  font-size: var(--label-px, 9px);
+  font-weight: 650;
   line-height: 1;
-  color: var(--w-on);
-  z-index: 2;
-  text-shadow: 0 0 2px var(--w-halo), 0 0 1px var(--w-halo);
-  overflow: hidden;
+  color: var(--text);
   white-space: nowrap;
 }
-/* The weekly bar keeps a fixed slice; the session cell above it takes whatever
-   is left, so it is always the dominant one. A one-window account has no weekly
-   bar at all and its single cell fills the row — the `.solo` class needs no
-   rule of its own now that heights come from flex. */
-.col .wk {
-  flex: 0 0 clamp(2px, 7vh, 4px);
-  border-radius: 1.5px;
-  opacity: 0.6;
+.cell > b.on {
+  color: var(--ink);
+  clip-path: inset(0 calc(100% - var(--f)) 0 0);
 }
-/* The weekly's pace mark is the same idea as the session's but a quieter one:
-   inset from both ends and dimmer, so it reads as a secondary tick rather than
-   competing with the bar above it. */
-.col .wk > i {
-  top: 20%;
-  bottom: 20%;
-  opacity: 0.45;
+.cell.wide > b {
+  justify-content: space-between;
+  padding: 0 4px;
+}
+.cell em {
+  font-style: normal;
+}
+/* The weekly bar keeps a fixed slice; the session above it takes whatever is
+   left, so it is always the dominant one. Quiet until it's the one to worry
+   about. */
+.cell.wk {
+  flex: 0 0 clamp(2px, 7vh, 4px);
+  border-radius: 2px;
+  opacity: 0.62;
+}
+.cell.wk.crit,
+.cell.wk.out {
+  opacity: 1;
+}
+.cell.wk > i {
+  width: 1px;
+  margin-left: -0.5px;
+  background: currentColor;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cell {
+    transition: none;
+  }
 }
 
 /* Resize handles, one per side edge. Invisible until the pointer is over the
@@ -217,7 +273,7 @@ body {
   bottom: 22%;
   width: 1px;
   border-radius: 1px;
-  background: var(--w-on);
+  background: var(--text);
   opacity: 0;
   transition: opacity 0.15s;
 }
@@ -240,6 +296,6 @@ body {
   align-self: center;
   height: 10px;
   border-radius: 2px;
-  background: var(--w-track);
+  background: var(--track);
   opacity: 0.5;
 }

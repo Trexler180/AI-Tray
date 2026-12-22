@@ -10,9 +10,6 @@ export const esc = (s) =>
 
 export const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 
-// How far through its window a gauge is, 0..100. Null when the provider didn't
-// report a window length, which is also what a cap with no clock behind it
-// (usage credits) gets — there is no "through the window" to show.
 // The recorder's key for one quota window — `provider|account|window`, exactly
 // as windows_history.rs writes it, so a bar on screen can be matched to the
 // history recorded for it. Codex has no account discriminator.
@@ -61,12 +58,15 @@ export function codexReserve(cx) {
   };
 }
 
-export function elapsedPercent(g) {
+// How far through its window a gauge is, 0..100. Null when the provider didn't
+// report a window length, which is also what a cap with no clock behind it
+// (usage credits) gets — there is no "through the window" to show.
+export function elapsedPercent(g, nowMs = Date.now()) {
   if (!g || typeof g.resets_at !== "number") return null;
   const span = (Number(g.window_minutes) || 0) * 60000;
   if (span <= 0) return null;
   const end = g.resets_at * 1000;
-  return clamp(((Date.now() - (end - span)) / span) * 100, 0, 100);
+  return clamp(((nowMs - (end - span)) / span) * 100, 0, 100);
 }
 
 // ---------- forecast ----------
@@ -108,12 +108,12 @@ export function meterTier(g, nowMs = Date.now()) {
   return "ok";
 }
 
-// The window to worry about first among `limits` ({ gauge, … }): the worst
-// tier; among windows heading for empty, the one that gets there soonest (a
-// session out in 40 minutes beats a weekly out on Thursday, whatever their
-// percentages); then the least left, then the soonest reset. Null for an
-// empty list. tray.rs ranks the same way.
-export function tightestLimit(limits, nowMs = Date.now()) {
+// `limits` ({ gauge, … }) with the one to worry about first at the front: the
+// worst tier; among windows heading for empty, the one that gets there soonest
+// (a session out in 40 minutes beats a weekly out on Thursday, whatever their
+// percentages); then the least left, then the soonest reset. tray.rs ranks the
+// same way.
+export function byUrgency(limits, nowMs = Date.now()) {
   const rank = (limit) => {
     const tier = meterTier(limit.gauge, nowMs);
     const runsOut = tier === "crit" ? runsOutAt(limit.gauge, nowMs) ?? nowMs / 1000 : null;
@@ -124,18 +124,19 @@ export function tightestLimit(limits, nowMs = Date.now()) {
       -(limit.gauge.resets_at ?? Number.MAX_SAFE_INTEGER),
     ];
   };
-  // Lexicographic: the first field that differs decides.
-  const worse = (a, b) => {
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
-    return false;
-  };
-  let best = null;
-  for (const limit of limits) {
-    if (!limit?.gauge) continue;
-    if (!best || worse(rank(limit), rank(best))) best = limit;
-  }
-  return best;
+  return limits
+    .filter((limit) => limit?.gauge)
+    .map((limit) => ({ limit, rank: rank(limit) }))
+    .sort((a, b) => {
+      // Lexicographic: the first field that differs decides.
+      const i = a.rank.findIndex((field, at) => field !== b.rank[at]);
+      return i < 0 ? 0 : b.rank[i] - a.rank[i];
+    })
+    .map(({ limit }) => limit);
 }
+
+// The one at the front, or null for an empty list.
+export const tightestLimit = (limits, nowMs = Date.now()) => byUrgency(limits, nowMs)[0] ?? null;
 
 // ---------- account visibility ----------
 // The key an account is shown or hidden by, on both surfaces. Claude accounts

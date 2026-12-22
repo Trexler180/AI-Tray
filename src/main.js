@@ -2523,6 +2523,13 @@ function settingsWidget() {
       true
     );
     html += settingRow(
+      "Percentages",
+      "Beside the names, once every bar has the room",
+      "data-widget-option=\"show_figures\"",
+      widgetSettings.show_figures !== false,
+      true
+    );
+    html += settingRow(
       "Recent usage",
       "Highlight what each session bar burned lately",
       "data-widget-option=\"show_recent\"",

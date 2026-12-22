@@ -63,6 +63,10 @@ pub struct WidgetSettings {
     /// pixels tall, so it is worth asking for rather than arriving unannounced.
     #[serde(default)]
     pub show_recent: bool,
+    /// Write each account's percentage beside its name, once every cell is wide
+    /// enough to have one.
+    #[serde(default = "yes")]
+    pub show_figures: bool,
     /// How far back that band reaches. Shared with the panel's meters, which is
     /// why it lives here rather than in the panel's own display preferences:
     /// this is the only store both windows can read and be notified about.
@@ -114,6 +118,7 @@ impl Default for WidgetSettings {
             show_pace: true,
             show_weekly: true,
             show_recent: false,
+            show_figures: true,
             recent_minutes: DEFAULT_RECENT_MINUTES,
             account_rows: HashMap::new(),
             monitor: None,
@@ -994,6 +999,7 @@ pub fn set_widget_option(
             "show_pace" => settings.show_pace = value,
             "show_weekly" => settings.show_weekly = value,
             "show_recent" => settings.show_recent = value,
+            "show_figures" => settings.show_figures = value,
             other => return Err(format!("unknown widget option: {other}")),
         }
         settings.clone()

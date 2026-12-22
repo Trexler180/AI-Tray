@@ -1,23 +1,8 @@
-// Taskbar widget: one segmented cell per account, flowed across two rows.
-//
-// The layout rule (from design/taskbar-flowed-cells-mockups.html, treatment 01):
-// accounts in reading order — Codex first, then Claude — split ceil(n/2) onto
-// the top row and the rest below. So 1 Codex + 2 Claude puts the Codex and the
-// first Claude on top and the second Claude across the row underneath, instead
-// of one stretched Codex cell above a cramped pair.
+// The taskbar widget's window: keeps the cells current, and turns presses into
+// clicks, moves and resizes. What a cell looks like is in cells.js.
 
-import {
-  accountShown,
-  clamp,
-  claudeAccount,
-  CODEX_ACCOUNT,
-  codexReserve,
-  elapsedPercent,
-  esc,
-  groupKey,
-  historyKey,
-  widgetRows,
-} from "./shared.js";
+import { hoverText, widgetCells, widgetMarkup } from "./cells.js";
+import { morph } from "./morph.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -31,7 +16,10 @@ const grips = {
 
 /** Horizontal padding on `.w`, doubled — the rail is the window less that. */
 const SIDE_PADDING = 18;
+/** `gap` on `.row`. */
 const CGAP = 2;
+/** Breathing room a name needs inside its cell before it reads as cramped. */
+const NAME_PAD = 7;
 /** Mirrors MIN_WIDTH/MAX_WIDTH in widget.rs, which clamps authoritatively. Kept
  *  here so a drag past the limit doesn't build up slack that has to be undone
  *  before the width responds again. */
@@ -43,14 +31,11 @@ const MAX_WIDTH = 420;
 function rail() {
   return Math.max(24, window.innerWidth - SIDE_PADDING);
 }
-/** Breathing room a name needs inside its cell before it reads as cramped. */
-const NAME_PAD = 6;
-
 /** Label size, scaled to the strip the widget landed in and published to CSS.
- *  JS owns it because the fit test below measures against it — a hardcoded
- *  estimate in one place and a font-size in the other would drift apart. */
+ *  Owned here because the fit test below measures against it: an estimate in one
+ *  place and a font-size in the other would drift apart. */
 function labelPx() {
-  return Math.min(9, Math.max(6, window.innerHeight * 0.15));
+  return Math.min(11, Math.max(7, window.innerHeight * 0.185));
 }
 
 /** Real text measurement rather than a characters-times-a-constant guess:
@@ -58,7 +43,7 @@ function labelPx() {
  *  and the guess is what let names overflow their cells the first time. */
 const measurer = document.createElement("canvas").getContext("2d");
 function textWidth(text, px) {
-  measurer.font = `800 ${px}px -apple-system, "Segoe UI", system-ui, sans-serif`;
+  measurer.font = `650 ${px}px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif`;
   return measurer.measureText(text).width;
 }
 
@@ -68,6 +53,7 @@ let data = null;
 let opts = {
   show_pace: true,
   show_weekly: true,
+  show_figures: true,
   show_recent: false,
   recent_minutes: 60,
   account_rows: {},
@@ -79,222 +65,30 @@ let burns = null;
  *  panel or the other way round. */
 let visibility = { panel_hidden: [], widget_hidden: [] };
 
-/** Whether this account has a cell on the widget. */
-const shown = (id) => accountShown(visibility, "widget", id);
-
-/** One account's two windows, in the shape the renderer wants. `id` is the key
- *  it is shown, hidden and pinned to a row by; `keys` are the recorder's, for
- *  looking up what each window burned lately. */
-function account(id, label, provider, five, week, keys = {}) {
-  if (!five && !week) return null;
-  return { id, label, provider, five, week, fiveKey: keys.five, weekKey: keys.week };
-}
-
-/** Quota windows are grouped the same way the backend groups them when it
- *  derives `primary`/`secondary` (see codex.rs `gauge_for_group`), so this
- *  fallback finds the same gauge if those fields are ever absent. */
-function gaugeForGroup(quotas, group) {
-  return quotas?.find((q) => q.group === group)?.gauge || null;
-}
-
-/** Codex is a single account today; Claude reports one entry per config
- *  directory. Both arrive here as the same flat shape.
- *
- *  Either window may be missing: Codex plans that only meter weekly report no
- *  session window at all, and `column` draws those as a single bar. */
-function accounts(usage) {
-  const out = [];
-  const cx = usage?.codex;
-  if (cx?.available && shown(CODEX_ACCOUNT)) {
-    const five = cx.primary || gaugeForGroup(cx.quotas, "session");
-    const week = cx.secondary || gaugeForGroup(cx.quotas, "weekly");
-    const reserve = codexReserve(cx);
-    // With the regular limit drained, a full bar says nothing new; what's
-    // worth a glance is how much Luna Reserve is left. So the cell becomes the
-    // reserve until the regular limit is back — or the reserve runs dry too.
-    const a =
-      reserve?.drained && !reserve.spent
-        ? account(CODEX_ACCOUNT, reserve.primary.label, "codex", reserve.primary.gauge, null, {
-            five: historyKey("codex", "", reserve.primary.id),
-          })
-        : account(CODEX_ACCOUNT, "Codex", "codex", five, week, {
-            five: groupKey("codex", "", cx.quotas, "session", "session"),
-            week: groupKey("codex", "", cx.quotas, "weekly", "weekly"),
-          });
-    if (a) out.push(a);
+/** Which way the bars run, as the panel's meters are set to. Both windows are
+ *  the same origin, so they share the storage the choice is kept in, and a
+ *  change made in the panel arrives as a `storage` event. */
+const fillsUp = () => {
+  try {
+    return localStorage.getItem("meterFillsUp") === "1";
+  } catch {
+    return false;
   }
-  const cl = usage?.claude;
-  if (cl?.available) {
-    const list = cl.accounts?.length ? cl.accounts : null;
-    if (list) {
-      for (const acct of list) {
-        const id = claudeAccount(acct.id);
-        if (!shown(id)) continue;
-        const a = account(id, acct.label || "Claude", "claude", acct.five_hour, acct.seven_day, {
-          five: groupKey("claude", acct.id, acct.quotas, "session", "session"),
-          week: groupKey("claude", acct.id, acct.quotas, "weekly", "weekly"),
-        });
-        if (a) out.push(a);
-      }
-    } else if (shown(claudeAccount(""))) {
-      // No account list means nothing was recorded against an account id
-      // either, so these windows have no history to look up. It is still one
-      // account as far as hiding goes, keyed by the empty directory the panel
-      // uses for the same fallback row.
-      const a = account(claudeAccount(""), "Claude", "claude", cl.five_hour, cl.seven_day);
-      if (a) out.push(a);
-    }
-  }
-  return out;
-}
-
-const pct = (g) => clamp(Number(g?.used_percent) || 0, 0, 100);
-
-/** The whole name when it fits, the initial when it doesn't. Never a fragment:
- *  a truncated name is worse than no name, because it looks like a bug. */
-function nameFor(acct, cols) {
-  const cellWidth = (rail() - CGAP * (cols - 1)) / cols;
-  const px = labelPx();
-  const fits = (s) => textWidth(s, px) + NAME_PAD <= cellWidth;
-  const label = acct.label.trim();
-  if (fits(label)) return label;
-
-  // Real account labels are derived from folder names, so they often lead with
-  // the provider — "claude-work", ".codex personal". The cell's colour already
-  // says which provider it is, so that token is the first thing worth dropping.
-  const words = label.split(/[\s\-_/\\.]+/).filter(Boolean);
-  const distinct = words.length > 1 && /^(claude|codex|\.claude|\.codex)$/i.test(words[0])
-    ? words.slice(1)
-    : words;
-  for (const candidate of [distinct.join(" "), distinct[0]]) {
-    if (candidate && fits(candidate)) return candidate;
-  }
-  return ((distinct[0] || label)[0] || "?").toUpperCase();
-}
-
-/** `draw` rather than `opts` — the module-level `opts` holds the user's saved
- *  settings, and shadowing it here would make a future reach for
- *  `opts.show_pace` inside this function silently read the wrong object. */
-function cell(g, colour, draw = {}) {
-  if (!g) return `<span class="cell ${draw.cls || ""}" style="--p:0;--c:${colour}"></span>`;
-  const p = pct(g);
-  const hot = p >= 90;
-  // A used-up window trades its full red bar for a countdown: the bar only
-  // says "stop", where the time says when you can start again.
-  const out = p >= 100 && draw.name && typeof g.resets_at === "number";
-  const pace = draw.pace ? elapsedPercent(g) : null;
-  const mark = pace === null ? "" : `<i style="--t:${pace.toFixed(1)}"></i>`;
-  const label = out
-    ? `<b>↻ ${esc(untilText(g.resets_at))}</b>`
-    : draw.name
-      ? `<b>${esc(draw.name)}</b>`
-      : "";
-  if (out)
-    return `<span class="cell out ${draw.cls || ""}" style="--p:0;--c:${colour}">${mark}${label}</span>`;
-  // The band can't be wider than the fill it sits in: a rolling window that dipped
-  // and climbed again can total more rises than it currently reads.
-  const recent = Math.min(draw.recent || 0, p);
-  const band = recent < RECENT_MIN_PCT ? "" : `<s></s>`;
-  return `<span class="cell ${hot ? "hot" : ""} ${draw.cls || ""}"
-    style="--p:${p.toFixed(1)};--c:${colour};--r:${recent.toFixed(
-    1
-  )}"><u></u>${band}${mark}${label}</span>`;
-}
-
-/** "58m", "3h", "2d" until a unix time — short enough for a cell. */
-function untilText(unix) {
-  const minutes = Math.max(0, Math.round((unix * 1000 - Date.now()) / 60000));
-  if (minutes < 60) return `${minutes}m`;
-  if (minutes < 48 * 60) return `${Math.round(minutes / 60)}h`;
-  return `${Math.round(minutes / 1440)}d`;
-}
-
-/** "4:10 pm", as the panel prints clock times. */
-const clock = (unix) =>
-  new Date(unix * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).toLowerCase();
-
-/** One window, for the hover readout: "62% left · resets 4:10 pm". */
-function windowLine(g) {
-  if (!g) return "";
-  const p = pct(g);
-  const resets = typeof g.resets_at === "number" ? g.resets_at : null;
-  if (p >= 100) return resets ? `used up · back ${clock(resets)}` : "used up";
-  const when = resets
-    ? resets * 1000 - Date.now() < 20 * 3600 * 1000
-      ? ` · resets ${clock(resets)}`
-      : ` · resets ${new Date(resets * 1000).toLocaleDateString([], { weekday: "short" })}`
-    : "";
-  return `${(100 - p).toFixed(0)}% left${when}`;
-}
-
-/** The exact numbers behind the bars, shown on hover. The bars give the shape
- *  at a glance; this is for when the number itself matters. */
-function hoverText(list) {
-  const lines = list.map((a) => {
-    const five = windowLine(a.five);
-    const week = a.five && a.week ? `, weekly ${windowLine(a.week)}` : "";
-    return `${a.label}: ${five || windowLine(a.week)}${week}`;
-  });
-  return [...lines, "Click to open the panel · drag to move"].join("\n");
-}
-
-/** Below this the band is a sub-pixel sliver on a taskbar-width bar, which
- *  reads as a rendering artefact rather than a reading. */
-const RECENT_MIN_PCT = 0.5;
-
-/** What a window burned lately, or null if there is nothing worth drawing:
- *  the band is off, the window has no record, or the recorder says the figure
- *  reaches too much further back than asked to pass as "the last X". */
-function burnFor(key) {
-  if (!opts.show_recent || !key) return null;
-  const burn = burns?.[key];
-  return burn?.matched ? burn.spent : null;
-}
-
-function column(acct, cols) {
-  const colour = acct.provider === "codex" ? "var(--codex)" : "var(--claude)";
-  const name = nameFor(acct, cols);
-  const pace = opts.show_pace;
-  const week = opts.show_weekly ? acct.week : null;
-
-  // Plans that report only one window — weekly-only, or session-only — get a
-  // single bar filling the whole slot rather than a real bar stacked on an
-  // empty one. An empty bar reads as "nothing used", which is the opposite of
-  // "this account has no such window". Filling the slot also keeps every
-  // column the same height, so the rows stay aligned. Turning the weekly bar
-  // off in Settings puts every account down this same path.
-  //
-  // The fallback deliberately reads the *real* weekly, not the filtered one: an
-  // account whose only window is weekly still has to draw something when the
-  // weekly bar is switched off, or it disappears from the widget entirely.
-  const only = acct.five && week ? null : acct.five || acct.week;
-  if (only) {
-    const recent = burnFor(acct.five ? acct.fiveKey : acct.weekKey);
-    return `<div class="col">${cell(only, colour, { pace, name, cls: "solo", recent })}</div>`;
-  }
-
-  // No band on the weekly bar: it is a few pixels tall and a week's allowance
-  // barely moves in an hour, so it would be noise rather than a reading.
-  return `<div class="col">
-    ${cell(acct.five, colour, { pace, name, recent: burnFor(acct.fiveKey) })}
-    ${cell(week, colour, { cls: "wk", pace })}
-  </div>`;
-}
+};
 
 function render() {
-  document.documentElement.style.setProperty("--label-px", `${labelPx().toFixed(2)}px`);
-  const list = accounts(data);
-  host.title = list.length ? hoverText(list) : "AI Usage · click to open the panel";
+  const px = labelPx();
+  document.documentElement.style.setProperty("--label-px", `${px.toFixed(2)}px`);
+  const list = widgetCells(data, visibility);
+  const up = fillsUp();
+  const title = list.length ? hoverText(list, { fillsUp: up }) : "AI Usage, click to open the panel";
+  if (host.title !== title) host.title = title;
   if (!list.length) {
-    content.innerHTML = `<div class="idle"></div>`;
+    morph(content, `<div class="idle"></div>`);
     return;
   }
-  content.innerHTML = `<div class="grid">${widgetRows(list, opts.account_rows)
-    .map(
-      (row) =>
-        `<div class="row">${row.map((a) => column(a, row.length)).join("")}</div>`
-    )
-    .join("")}</div>`;
+  const fits = (text, cols) => textWidth(text, px) + NAME_PAD <= (rail() - CGAP * (cols - 1)) / cols;
+  morph(content, widgetMarkup(list, { opts, burns, fillsUp: up, fits }));
 }
 
 async function refresh() {
@@ -371,10 +165,13 @@ subscribe("account-visibility", (event) => {
   if (event.payload) visibility = event.payload;
   render();
 });
+window.addEventListener("storage", (event) => {
+  if (event.key === "meterFillsUp") render();
+});
 // The strip changes height when the taskbar is switched to small icons, or when
 // the widget moves to a display at another scale. Labels are sized off that.
-// Throttled: this also fires on every frame of a grip-drag, and each render is
-// a full rebuild plus a text measurement per cell.
+// Throttled: this also fires on every frame of a grip-drag, and each render
+// measures every name.
 let renderQueued = false;
 window.addEventListener("resize", () => {
   if (renderQueued) return;
