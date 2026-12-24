@@ -14,14 +14,17 @@ import {
   atText,
   clockTime,
   DAY,
+  dayName,
   dayShort,
   durText,
+  fmtDate,
   gapText,
   HOUR,
   hourTick,
   MINUTE,
   modelName,
   monthDay,
+  monthName,
   pctText,
   shareText,
   tokens,
@@ -121,6 +124,63 @@ test("the short form of when", () => {
 
 test("a bare date is the day it says, wherever it is read", () => {
   assert.equal(dayShort("2026-12-08"), monthDay(new Date(2026, 11, 8).getTime()));
+});
+
+// What each one stands in for, as the browser writes it.
+const WRITTEN = [
+  [weekday, { weekday: "short" }],
+  [monthName, { month: "short" }],
+  [monthDay, { month: "short", day: "numeric" }],
+  [(ms) => fmtDate(ms / 1000), { year: "numeric", month: "short", day: "numeric" }],
+];
+function writtenRight(ms, where) {
+  const date = new Date(ms);
+  for (const [write, options] of WRITTEN)
+    assert.equal(write(ms), date.toLocaleDateString([], options), `${where} ${date.toISOString()}`);
+  const clock = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }).toLowerCase();
+  assert.equal(clockTime(ms / 1000), clock, `${where} ${date.toISOString()}`);
+}
+
+// Runs `check` as if the machine had been taken there.
+function inZone(zone, check) {
+  const home = process.env.TZ;
+  process.env.TZ = zone;
+  try {
+    assert.equal(new Intl.DateTimeFormat().resolvedOptions().timeZone, zone);
+    check();
+  } finally {
+    if (home === undefined) delete process.env.TZ;
+    else process.env.TZ = home;
+  }
+}
+
+test("dates are written as the browser would, wherever the machine is taken", () => {
+  // Denver and Phoenix agree in winter and are an hour apart in summer.
+  const zones = ["America/Denver", "America/Phoenix", "Asia/Tehran", "Australia/Lord_Howe", "Pacific/Kiritimati"];
+  for (const zone of [...zones, zones[0]])
+    inZone(zone, () => {
+      for (let ms = now - 300 * DAY; ms < now + 100 * DAY; ms += 55 * HOUR + 7 * MINUTE) writtenRight(ms, zone);
+    });
+});
+
+test("the hour the clocks change is written as the browser would", () => {
+  inZone("America/New_York", () => {
+    for (const change of ["2026-03-08T07:00Z", "2026-11-01T06:00Z"])
+      for (let m = -90; m <= 90; m += 15) writtenRight(Date.parse(change) + m * MINUTE, "New York");
+    // One o'clock comes round twice that night.
+    assert.equal(clockTime(Date.parse("2026-11-01T05:30Z") / 1000), clockTime(Date.parse("2026-11-01T06:30Z") / 1000));
+    assert.equal(dayName("2026-11-01"), new Date(2026, 10, 1).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }));
+  });
+});
+
+test("a date that isn't one is said to be, not thrown", () => {
+  for (const write of [weekday, monthName, monthDay, dayName, dayShort])
+    for (const nonsense of [NaN, undefined, Infinity, "soon"]) assert.equal(write(nonsense), "Invalid Date");
+  assert.equal(clockTime(undefined), "invalid date");
+  assert.equal(fmtDate(NaN), "Invalid Date");
+  assert.equal(fmtDate(undefined), "");
+  // Nothing at all counts as the start of 1970, as it does for Date.
+  assert.equal(monthDay(null), monthDay(0));
 });
 
 test("time left rounds down and never says zero", () => {
