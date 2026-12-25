@@ -6,6 +6,8 @@ pub enum DataSource {
     LiveApi,
     MemoryCache,
     LocalLogs,
+    /// Asked for the first time, and no answer yet.
+    Loading,
     #[default]
     Unavailable,
 }
@@ -21,6 +23,15 @@ pub struct DataHealth {
     pub files_scanned: u64,
     pub files_cached: u64,
     pub files_skipped: u64,
+}
+
+impl DataHealth {
+    pub fn loading() -> Self {
+        Self {
+            source: DataSource::Loading,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -53,6 +64,16 @@ pub struct History {
     pub month: Period,
     pub estimate: EstimateMetadata,
     pub history_health: DataHealth,
+}
+
+impl History {
+    /// Before the logs have been read. Its zeroes are not a finding.
+    pub fn loading() -> Self {
+        Self {
+            history_health: DataHealth::loading(),
+            ..Default::default()
+        }
+    }
 }
 
 /// What some number of days came to and where it went. Rows are dearest first,
@@ -278,6 +299,11 @@ pub struct ClaudeUsage {
 pub struct Usage {
     pub codex: CodexUsage,
     pub claude: ClaudeUsage,
+    /// When the live gauges are from, or 0 while none have been read.
     pub generated_at: i64,
+    /// Put together before every provider had answered. Only for looking at.
+    pub partial: bool,
+    /// Counts up with every snapshot shown. Two can share a `generated_at`.
+    pub revision: u64,
     pub error: Option<String>,
 }

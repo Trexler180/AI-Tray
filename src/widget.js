@@ -3,6 +3,7 @@
 
 import { hoverText, widgetCells, widgetMarkup } from "./cells.js";
 import { morph } from "./morph.js";
+import { isNewer } from "./shared.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -94,7 +95,7 @@ function render() {
 async function refresh() {
   try {
     const cached = await invoke("get_cached_usage");
-    if (cached) data = cached;
+    if (isNewer(cached, data)) data = cached;
   } catch {
     // Keep the last snapshot on screen; the widget never blanks on a hiccup.
   }
@@ -147,7 +148,7 @@ function subscribe(name, handler) {
   });
 }
 
-// The backend broadcasts this whenever a background collection finishes.
+// The backend broadcasts this whenever a collection has something new to show.
 subscribe("usage-updated", refresh);
 // ...and this when the Settings tab changes how the widget should draw.
 subscribe("widget-settings", (event) => {

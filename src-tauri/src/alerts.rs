@@ -1,3 +1,4 @@
+use crate::collect::Collected;
 use crate::models::{ClaudeAccountUsage, CodexResets, Gauge, QuotaWindow, ResetCredit, Usage};
 use chrono::Utc;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
@@ -273,13 +274,30 @@ struct ClaudeResetAlertState {
 
 #[derive(Default)]
 struct AlertRuntime {
+    /// The newest complete snapshot, which is what the alerts and the tray read.
     latest_usage: Option<Usage>,
+    /// What a collection newer than that one has so far, and its generation.
+    partial: Option<(Usage, u64)>,
+    /// The last `Usage::revision` given out.
+    revision: u64,
     windows: HashMap<WindowKey, WindowState>,
     /// Generation of the snapshot last applied. Collections can finish out
     /// of order; an older snapshot must not step the state machine backwards.
     applied_generation: u64,
     resets: ResetAlertState,
     claude_resets: ClaudeResetAlertState,
+}
+
+impl AlertRuntime {
+    fn on_show(&self) -> Option<&Usage> {
+        self.partial.as_ref().map(|(usage, _)| usage).or(self.latest_usage.as_ref())
+    }
+
+    /// `usage`, marked as newer than everything shown before it.
+    fn numbered(&mut self, usage: Usage) -> Usage {
+        self.revision += 1;
+        Usage { revision: self.revision, ..usage }
+    }
 }
 
 pub struct AlertState {
@@ -343,8 +361,36 @@ impl AlertState {
         Ok(settings.clone())
     }
 
+    /// The newest complete snapshot.
     pub fn latest_usage(&self) -> Option<Usage> {
         self.runtime.lock().unwrap().latest_usage.clone()
+    }
+
+    /// The same with the generation it was applied under, to observe it again.
+    pub fn latest_with_generation(&self) -> Option<(Usage, u64)> {
+        let runtime = self.runtime.lock().unwrap();
+        Some((runtime.latest_usage.clone()?, runtime.applied_generation))
+    }
+
+    /// The newest there is to look at, complete or not.
+    pub fn usage_on_show(&self) -> Option<Usage> {
+        self.runtime.lock().unwrap().on_show().cloned()
+    }
+
+    /// Put what a collection has so far on show, over the gauges already there.
+    /// Nothing else hears of it: no alert, no recorded window, no tray. Returns
+    /// whether it was wanted, which it isn't once a collection that started
+    /// later has got as far, or this one has finished.
+    pub fn show_partial(&self, so_far: Collected, generation: u64) -> bool {
+        let mut runtime = self.runtime.lock().unwrap();
+        let overtaken = runtime.partial.as_ref().is_some_and(|(_, by)| generation < *by);
+        if overtaken || generation <= runtime.applied_generation {
+            return false;
+        }
+        let usage = so_far.into_usage(runtime.on_show());
+        let usage = runtime.numbered(usage);
+        runtime.partial = Some((usage, generation));
+        true
     }
 
     /// Record that a collection outside this module (the panel's own refresh)
@@ -394,8 +440,14 @@ impl AlertState {
             if generation < runtime.applied_generation {
                 return Vec::new();
             }
-            runtime.applied_generation = generation;
-            runtime.latest_usage = Some(usage.clone());
+            // The same one again, for a setting that changed, is nothing new to
+            // show. Any other replaces a partial even of a later collection: all
+            // its gauges are read, where that one's are carried over.
+            if generation > runtime.applied_generation {
+                runtime.applied_generation = generation;
+                runtime.partial = None;
+                runtime.latest_usage = Some(runtime.numbered(usage.clone()));
+            }
 
             let steps = settings.warn_steps();
             // Warnings re-arm once usage falls well under the lowest step.
@@ -689,7 +741,11 @@ pub fn refresh_for_alerts(app: AppHandle) {
     };
 
     tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(crate::collect_usage_sync).await;
+        let handle = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            crate::collect::collect(&handle, generation)
+        })
+        .await;
         let state = app.state::<AlertState>();
         state.refresh_inflight.store(false, Ordering::SeqCst);
         let Ok(usage) = result else { return };
@@ -1119,6 +1175,7 @@ fn settings_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect::tests::{everything, logs};
     use crate::models::{ClaudeAccountUsage, ClaudeUsage, CodexUsage, QuotaWindow, Usage};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -1313,6 +1370,88 @@ mod tests {
         state.notification_events(&codex_session_usage(95.0, 1_000), 1);
         assert!(state.notification_events(&codex_session_usage(100.0, 1_000), 2).is_empty());
         assert!(state.notification_events(&codex_session_usage(20.0, 2_000), 3).is_empty());
+    }
+
+    /// The Codex gauge on show, the day's cost beside it, and whether that is
+    /// all there will be.
+    fn on_show(state: &AlertState) -> (Option<f64>, f64, bool) {
+        let usage = state.usage_on_show().unwrap();
+        let used = usage.codex.primary.map(|gauge| gauge.used_percent);
+        (used, usage.codex.history.today.cost, !usage.partial)
+    }
+
+    fn finish(state: &AlertState, cost: f64, used: f64, generation: u64) -> Vec<(String, String)> {
+        state.notification_events(&everything(cost, &["home", "work"], used).into_usage(None), generation)
+    }
+
+    #[test]
+    fn a_partial_snapshot_is_shown_and_leaves_the_alerts_alone() {
+        let state = state_with(true, true);
+        assert!(state.show_partial(logs(1.0, &["home", "work"]), 1));
+        assert_eq!(on_show(&state), (None, 1.0, false));
+        // Not a reading, so the first real one is still the silent baseline.
+        assert!(state.latest_usage().is_none());
+        assert!(state.runtime.lock().unwrap().windows.is_empty());
+        assert!(finish(&state, 1.0, 100.0, 1).is_empty());
+
+        // Used up, then gauges missing, then used up as before: no "reset".
+        assert!(state.show_partial(logs(2.0, &["home", "work"]), 2));
+        assert_eq!(on_show(&state), (Some(100.0), 2.0, false));
+        assert_eq!(state.latest_usage().unwrap().codex.history.today.cost, 1.0);
+        assert!(finish(&state, 2.0, 100.0, 2).is_empty());
+        assert_eq!(on_show(&state), (Some(100.0), 2.0, true));
+        // And the real reset is still news, once for each of three accounts.
+        state.show_partial(logs(3.0, &["home", "work"]), 3);
+        assert_eq!(finish(&state, 3.0, 5.0, 3).len(), 3);
+    }
+
+    #[test]
+    fn every_snapshot_shown_counts_as_newer_than_the_last() {
+        let state = test_state();
+        let revision = || state.usage_on_show().unwrap().revision;
+        let mut seen = Vec::new();
+        for generation in 1..4 {
+            state.show_partial(logs(1.0, &[]), generation);
+            seen.push(revision());
+            // Within the same second, as far as `generated_at` can tell.
+            finish(&state, 1.0, 10.0, generation);
+            seen.push(revision());
+        }
+        assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn overlapping_collections_never_step_back() {
+        let state = test_state();
+        finish(&state, 1.0, 10.0, 1);
+        // Two under way. The one that began first can't cover the other's logs.
+        assert!(state.show_partial(logs(3.0, &[]), 3));
+        assert!(!state.show_partial(logs(2.0, &[]), 2));
+        assert_eq!(on_show(&state), (Some(10.0), 3.0, false));
+        // Its gauges are read, though, and those are worth having.
+        finish(&state, 2.0, 20.0, 2);
+        assert_eq!(on_show(&state), (Some(20.0), 2.0, true));
+        assert!(state.show_partial(logs(3.0, &[]), 3));
+        assert_eq!(on_show(&state), (Some(20.0), 3.0, false));
+        finish(&state, 3.0, 30.0, 3);
+        // Anything still to come from either is too late.
+        assert!(!state.show_partial(logs(2.0, &[]), 2));
+        assert!(!state.show_partial(logs(3.0, &[]), 3));
+        finish(&state, 2.0, 20.0, 2);
+        assert_eq!(on_show(&state), (Some(30.0), 3.0, true));
+    }
+
+    #[test]
+    fn switching_alerts_on_does_not_make_a_running_collection_late() {
+        let state = test_state();
+        finish(&state, 1.0, 10.0, state.next_generation());
+        let running = state.next_generation();
+        state.show_partial(logs(2.0, &[]), running);
+        let (usage, generation) = state.latest_with_generation().unwrap();
+        state.notification_events(&usage, generation);
+        assert_eq!(on_show(&state), (Some(10.0), 2.0, false));
+        finish(&state, 2.0, 20.0, running);
+        assert_eq!(on_show(&state), (Some(20.0), 2.0, true));
     }
 
     #[test]

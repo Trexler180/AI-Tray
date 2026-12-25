@@ -14,6 +14,7 @@ import {
   flowSeconds,
   groupKey,
   historyKey,
+  isNewer,
   meterTier,
   rateText,
   runsOutAt,
@@ -228,4 +229,15 @@ test("flowSeconds sweeps faster the harder a window is spent", () => {
   assert.ok(flowSeconds(14) < flowSeconds(2));
   assert.equal(flowSeconds(0.1), 8);
   assert.equal(flowSeconds(1000), 0.9);
+});
+
+test("the whole of a collection is newer than its first numbers, even within a second", () => {
+  const first = { generated_at: 100, revision: 7, partial: true };
+  const whole = { generated_at: 100, revision: 8, partial: false };
+  assert.ok(isNewer(whole, first));
+  assert.ok(!isNewer(first, whole));
+  assert.ok(!isNewer(whole, whole));
+  assert.ok(isNewer(first, null));
+  assert.ok(!isNewer(null, null));
+  assert.ok(!isNewer(null, first));
 });

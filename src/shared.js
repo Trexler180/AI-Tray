@@ -235,6 +235,12 @@ export function rateText(perHour) {
   return `${perHour >= 10 ? perHour.toFixed(0) : perHour.toFixed(1)}%/h`;
 }
 
+// ---------- which snapshot is newer ----------
+// By Rust's own count. The time in one is no guide: a round's first numbers and
+// its last can be from the same second.
+export const isNewer = (snapshot, shown) =>
+  !!snapshot && (!shown || snapshot.revision > shown.revision);
+
 // ---------- live motion ----------
 // Where a meter has probably got to since it was last read, carrying on at its
 // recent speed. Never past 100%, and never past the reset: after that the

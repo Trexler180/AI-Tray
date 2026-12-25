@@ -78,7 +78,7 @@ function check({ head, body }, where) {
   }
 }
 
-const SCENES = ["busy", "calm", "out", "spent", "many", "twins", "offline", "empty", "first-run", "failing"];
+const SCENES = ["busy", "calm", "out", "spent", "many", "twins", "offline", "empty", "first-run", "connecting", "reading", "failing"];
 const SWITCHES = ["meterFillsUp", "meterMotion", "showBurnRate", "showBurnProjection", "showRecentBurn"];
 const SECTIONS = ["alerts", "display", "widget", "accounts", "advanced"];
 
@@ -196,6 +196,60 @@ test("the reset that lapses first is the one offered, unless another was asked f
   // Nothing banked is the ordinary state, and not worth a line.
   state.data.codex.resets.credits = [];
   assert.doesNotMatch(codexScreen().body, /Limits<\/h2>|data-reset-use/);
+});
+
+test("a provider still to answer is loading, not signed out", async () => {
+  await load("connecting");
+  Object.assign(prefs, { compactOverview: "off", settingsSection: "advanced", valueOpen: false });
+  const screens = [overview, codexScreen, claudeScreen, windowsScreen, settingsScreen].map((screen) => screen());
+  for (const { head, body } of screens)
+    assert.doesNotMatch(head + body, /unavailable|signed in|sign in (to|with)|no data|logs only|class="dot warn"|class="stamp"/i);
+  const [over, codex, claude, windows] = screens.map(({ body }) => body);
+  // What the logs know is there already, last known Codex limits included.
+  assert.match(over, /API value|today/);
+  assert.match(codex, /data-meter=/);
+  assert.match(claude, /Loading live numbers/);
+  assert.match(windows, /Loading live windows/);
+  // One has answered and the rest haven't.
+  state.data.codex.live = true;
+  state.data.codex.health.source = "live_api";
+  prefs.compactOverview = "on";
+  assert.match(overview().body, /Still loading the rest/);
+  // Not on this machine is only said once that is known.
+  Object.assign(state.data.codex, { available: false, live: false });
+  assert.match(codexScreen().body, /No Codex sessions found/);
+  state.data.codex.health.source = "loading";
+  assert.match(codexScreen().body, /Loading Codex/);
+  prefs.compactOverview = "auto";
+});
+
+test("logs still being read are not a day without any use", async () => {
+  await load("reading");
+  Object.assign(prefs, { compactOverview: "off", settingsSection: "advanced" });
+  for (const open of [false, true]) {
+    prefs.valueOpen = open;
+    for (const { head, body } of [overview, codexScreen, claudeScreen, settingsScreen].map((screen) => screen()))
+      assert.doesNotMatch(head + body, /\$0|[^\d]0 tokens|Nothing used yet|unavailable|no data|class="dot warn"|estimate</i);
+    assert.match(codexScreen().body, /data-meter=[\s\S]*Reading the session logs/);
+    assert.match(claudeScreen().body, /data-meter=[\s\S]*Reading the session logs/);
+  }
+  // Codex's are in. Its own figure is whole; the total of both isn't yet.
+  state.data.codex.history_health.source = "local_logs";
+  state.data.claude.history_health = { source: "loading" };
+  state.data.codex.today = { cost: 3, tokens: 9 };
+  assert.match(overview().body, /\$3\.00 today[\s\S]*reading logs/);
+  assert.doesNotMatch(overview().head, /\$/);
+  // Claude has no account here and Codex's logs are slow: not signed out yet.
+  Object.assign(state.data.claude, { available: false, accounts: [] });
+  Object.assign(state.data.codex, { available: false, live: false, health: { source: "loading" } });
+  state.data.codex.history_health = { source: "loading" };
+  assert.match(overview().body, /Loading usage/);
+  assert.match(claudeScreen().body, /Loading Claude/);
+  assert.match(codexScreen().body, /Loading Codex/);
+  for (const { health, history_health } of [state.data.codex, state.data.claude])
+    health.source = history_health.source = "unavailable";
+  assert.match(overview().body, /Nothing to show yet/);
+  Object.assign(prefs, { compactOverview: "auto", valueOpen: false });
 });
 
 test("before the first numbers, and without them", () => {
