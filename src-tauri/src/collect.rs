@@ -1,16 +1,17 @@
 //! One round of collecting: two local log scans and three network sources, put
 //! together into the snapshot everything is drawn from.
 //!
-//! The logs are read in about a tenth of a second; a provider can take half a
-//! minute not to answer. So a round shows what it has as it goes: the fresh log
-//! numbers over the live gauges that were already on show. Such a snapshot is
-//! marked `partial` and is only ever looked at. Alerts, the recorded windows and
-//! the tray wait for the complete one (see `AlertState::show_partial`).
+//! The logs are usually read in about a tenth of a second, but a provider can
+//! take half a minute not to answer. So can the logs, the first time each file is
+//! opened and scanned for viruses. So a round shows what it has as it goes, over
+//! what was already on show. Such a snapshot is marked `partial` and is only ever
+//! looked at. Alerts, the recorded windows and the tray wait for the complete one
+//! (see `AlertState::show_partial`).
 
 use crate::alerts::AlertState;
 use crate::live::{self, CodexLive};
 use crate::models::{
-    ClaudeAccountUsage, ClaudeUsage, CodexResets, CodexUsage, DataHealth, DataSource, Usage,
+    ClaudeAccountUsage, ClaudeUsage, CodexResets, CodexUsage, DataHealth, DataSource, History, Usage,
 };
 use crate::{claude, codex, resets};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -18,8 +19,8 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-/// How long to wait for the other providers before showing one that answered.
-/// They usually answer together, and one repaint is enough for the lot.
+/// How long to wait for the other sources before showing one that landed. They
+/// usually come in together, and one repaint is enough for the lot.
 const SETTLE: Duration = Duration::from_millis(250);
 
 /// What a round has brought back so far. `None` is a source still out.
@@ -57,23 +58,38 @@ impl Collected {
         self.codex_logs.is_some() && self.claude_logs.is_some()
     }
 
-    fn is_complete(&self) -> bool {
-        self.has_logs()
-            && self.codex_live.is_some()
-            && self.claude_live.is_some()
-            && self.codex_resets.is_some()
+    fn has_answers(&self) -> bool {
+        self.codex_live.is_some() && self.claude_live.is_some() && self.codex_resets.is_some()
     }
 
-    /// Everything as one snapshot. A live source that is still out keeps what it
-    /// has in `shown`, the snapshot on show now, down to its health: nothing is
-    /// known to be wrong with it. With nothing on show it says it is loading.
+    fn is_complete(&self) -> bool {
+        self.has_logs() && self.has_answers()
+    }
+
+    /// Everything as one snapshot. A source that is still out keeps what it has
+    /// in `shown`, the snapshot on show now, down to its health: nothing is known
+    /// to be wrong with it. With nothing on show it says it is loading.
     pub(crate) fn into_usage(self, shown: Option<&Usage>) -> Usage {
         let partial = !self.is_complete();
-        let mut codex = self.codex_logs.unwrap_or_default();
-        let mut claude = self.claude_logs.unwrap_or_default();
-        let (codex_live, codex_health) = self.codex_live.unwrap_or_else(|| match shown {
-            Some(shown) => (gauges_on_show(&shown.codex), shown.codex.health.clone()),
-            None => (None, DataHealth::loading()),
+        let answered = self.has_answers();
+        // Without live gauges Codex falls back on the ones in its logs, so until
+        // those are read "no answer" is only half of one.
+        let settled = self.codex_logs.is_some();
+        let (codex_live, codex_health) = self
+            .codex_live
+            .filter(|(live, _)| live.is_some() || settled)
+            .unwrap_or_else(|| match shown {
+                Some(shown) => (gauges_on_show(&shown.codex), shown.codex.health.clone()),
+                None => (None, DataHealth::loading()),
+            });
+        let mut codex = self.codex_logs.unwrap_or_else(|| match shown {
+            Some(shown) => shown.codex.clone(),
+            None => CodexUsage { history: History::loading(), ..Default::default() },
+        });
+        let mut claude = self.claude_logs.unwrap_or_else(|| ClaudeUsage {
+            available: shown.is_some_and(|shown| shown.claude.available),
+            history: shown.map_or_else(History::loading, |shown| shown.claude.history.clone()),
+            ..Default::default()
         });
         let codex_resets = self
             .codex_resets
@@ -105,12 +121,10 @@ impl Collected {
         // Reset credits come from a separate live endpoint. Having reachable
         // credit data also means a Codex session exists, so surface the tab even
         // if the log scan and usage call both came up empty.
-        if let Some(r) = codex_resets {
-            if r.available {
-                codex.available = true;
-            }
-            codex.resets = Some(r);
+        if codex_resets.as_ref().is_some_and(|r| r.available) {
+            codex.available = true;
         }
+        codex.resets = codex_resets;
         // Live Claude gauges are per-account. The active account also fills the
         // top-level gauges, so the alert windows and any single-account view keep
         // reading `claude.five_hour`/`seven_day` unchanged. The token history on
@@ -139,10 +153,10 @@ impl Collected {
             claude,
             // When the gauges are from, which is what this is read as. The ones
             // carried over are no newer for the logs having been read again.
-            generated_at: if partial {
-                shown.map_or(0, |shown| shown.generated_at)
-            } else {
+            generated_at: if answered {
                 chrono::Utc::now().timestamp()
+            } else {
+                shown.map_or(0, |shown| shown.generated_at)
             },
             partial,
             revision: 0,
@@ -193,9 +207,9 @@ fn source<T: Default + 'static>(
 }
 
 /// Run every source at once and return when all are in. Until then `show` is
-/// handed what there is: first when the logs have been read, then whenever a
-/// provider has answered and the rest have not followed it.
-fn gather(sources: Vec<Source>, mut show: impl FnMut(Collected)) -> Collected {
+/// handed what there is: at once when the logs have been read, and otherwise
+/// whenever something has landed and nothing has followed it for `settle`.
+fn gather(sources: Vec<Source>, settle: Duration, mut show: impl FnMut(Collected)) -> Collected {
     std::thread::scope(|scope| {
         let (sender, receiver) = channel();
         for source in sources {
@@ -208,13 +222,15 @@ fn gather(sources: Vec<Source>, mut show: impl FnMut(Collected)) -> Collected {
         drop(sender);
 
         let mut so_far = Collected::default();
-        let mut settle = Duration::ZERO;
         let mut news = false;
+        let mut logs_shown = false;
         while !so_far.is_complete() {
-            let next = if news && so_far.has_logs() {
-                receiver.recv_timeout(settle)
-            } else {
+            let next = if !news {
                 receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else if so_far.has_logs() && !logs_shown {
+                receiver.recv_timeout(Duration::ZERO)
+            } else {
+                receiver.recv_timeout(settle)
             };
             match next {
                 Ok(landed) => {
@@ -224,7 +240,7 @@ fn gather(sources: Vec<Source>, mut show: impl FnMut(Collected)) -> Collected {
                 Err(RecvTimeoutError::Timeout) => {
                     show(so_far.clone());
                     news = false;
-                    settle = SETTLE;
+                    logs_shown = so_far.has_logs();
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -250,7 +266,7 @@ fn collect_into(alerts: &AlertState, generation: u64, mut shown: impl FnMut()) -
         source(live::claude_live_accounts, Landed::ClaudeLive),
         source(resets::codex_resets, Landed::CodexResets),
     ];
-    gather(sources, |mut so_far| {
+    gather(sources, SETTLE, |mut so_far| {
         if so_far.claude_live.is_none() {
             so_far.claude_waiting = live::claude_accounts_waiting();
         }
@@ -430,6 +446,108 @@ pub(crate) mod tests {
         assert_eq!((added.id.as_str(), added.health.source.clone()), ("added", DataSource::Loading));
     }
 
+    /// The two scans of `everything` still out, the providers in.
+    fn answers(accounts: &[&str], used: f64) -> Collected {
+        Collected { codex_logs: None, claude_logs: None, ..everything(0.0, accounts, used) }
+    }
+
+    #[test]
+    fn limits_that_beat_the_logs_do_not_call_the_usage_zero() {
+        let first = answers(&["home"], 40.0).into_usage(None);
+        assert!(first.partial && first.codex.live && first.claude.live && first.codex.available);
+        assert_eq!(first.codex.history.history_health.source, DataSource::Loading);
+        assert_eq!(first.claude.history.history_health.source, DataSource::Loading);
+        // Every gauge in it has just been read, which is what the time is of.
+        assert!(first.generated_at > 0);
+
+        // Codex's logs are in and Claude's are not: each speaks for itself.
+        let codex_logs = logs(3.0, &[]).codex_logs;
+        let half = Collected { codex_logs, ..answers(&["home"], 40.0) }.into_usage(Some(&first));
+        assert_eq!(half.codex.history.today.cost, 3.0);
+        assert_eq!(half.codex.history.history_health.source, DataSource::Unavailable);
+        assert_eq!(half.claude.history.history_health.source, DataSource::Loading);
+    }
+
+    #[test]
+    fn a_scan_still_running_keeps_the_usage_that_is_on_show() {
+        let before = everything(7.0, &["home"], 40.0).into_usage(None);
+        let now = answers(&["home"], 55.0).into_usage(Some(&before));
+        assert!(now.partial);
+        assert_eq!((now.codex.history.today.cost, now.claude.history.today.cost), (7.0, 7.0));
+        assert_eq!(now.claude.history.history_health.source, before.claude.history.history_health.source);
+        assert_eq!(now.codex.primary.unwrap().used_percent, 55.0);
+        assert_eq!(used(&now.claude.accounts[0]), Some(55.0));
+        // What the providers no longer report is gone, old snapshot or not.
+        let mut round = answers(&["home"], 55.0);
+        round.codex_resets = Some(None);
+        round.claude_live.as_mut().unwrap()[0] =
+            ClaudeAccountUsage { health: health(DataSource::Unavailable), ..account("home", None) };
+        let now = round.into_usage(Some(&before));
+        assert!(now.codex.resets.is_none() && !now.claude.live && now.claude.five_hour.is_none());
+    }
+
+    #[test]
+    fn codex_is_not_given_up_on_before_its_logs_have_been_read() {
+        let failed = || Collected {
+            codex_live: Some((None, health(DataSource::Unavailable))),
+            codex_resets: Some(None),
+            ..answers(&["home"], 40.0)
+        };
+        assert_eq!(failed().into_usage(None).codex.health.source, DataSource::Loading);
+        let before = everything(7.0, &["home"], 40.0).into_usage(None);
+        let now = failed().into_usage(Some(&before));
+        assert!(now.codex.live && now.codex.health.source == DataSource::LiveApi);
+        // With them it is what the logs say, or nothing.
+        let round = Collected { codex_logs: logs(1.0, &[]).codex_logs, ..failed() };
+        let now = round.into_usage(Some(&before));
+        assert!(!now.codex.live && now.codex.primary.is_none());
+        assert_eq!(now.codex.health.source, DataSource::Unavailable);
+    }
+
+    #[test]
+    fn every_order_of_arrival_ends_in_the_same_snapshot() {
+        let land = |n: usize| {
+            let all = everything(2.0, &["home", "work"], 55.0);
+            match n {
+                0 => Landed::CodexLogs(all.codex_logs.unwrap()),
+                1 => Landed::ClaudeLogs(all.claude_logs.unwrap()),
+                2 => Landed::CodexLive(all.codex_live.unwrap()),
+                3 => Landed::ClaudeLive(all.claude_live.unwrap()),
+                _ => Landed::CodexResets(all.codex_resets.unwrap()),
+            }
+        };
+        let text = |usage: Usage| serde_json::to_string(&Usage { generated_at: 0, ..usage }).unwrap();
+        let want = text(everything(2.0, &["home", "work"], 55.0).into_usage(None));
+        let before = everything(1.0, &["home", "work"], 40.0).into_usage(None);
+        let mut orders = 0;
+        for code in 0..5usize.pow(5) {
+            let order: Vec<usize> = (0..5).map(|place| code / 5usize.pow(place) % 5).collect();
+            if (0..5).any(|n| !order.contains(&n)) {
+                continue;
+            }
+            orders += 1;
+            for start in [None, Some(before.clone())] {
+                let (known, mut on_show) = (start.is_some(), start);
+                let mut so_far = logs(0.0, &["home", "work"]);
+                (so_far.codex_logs, so_far.claude_logs) = (None, None);
+                for n in &order {
+                    so_far.take(land(*n));
+                    let now = so_far.clone().into_usage(on_show.as_ref());
+                    for history in [&now.codex.history, &now.claude.history] {
+                        // Never a zero that isn't owned up to.
+                        assert!(history.today.cost > 0.0 || history.history_health.source == DataSource::Loading);
+                        assert!(!known || history.today.cost > 0.0);
+                    }
+                    assert!(!known || (now.codex.live && now.claude.accounts.iter().all(|a| a.live)));
+                    assert!(now.claude.available && now.claude.accounts.len() == 2);
+                    on_show = Some(now);
+                }
+                assert_eq!(text(on_show.unwrap()), want, "{order:?}");
+            }
+        }
+        assert_eq!(orders, 120);
+    }
+
     /// Five sources, the live ones each held until its channel is dropped.
     fn held(codex: Receiver<()>, claude: Receiver<()>, resets: Receiver<()>) -> Vec<Source> {
         vec![
@@ -447,7 +565,7 @@ pub(crate) mod tests {
         let mut held_back = vec![codex, claude, resets];
         let mut seen = Vec::new();
         // Each showing lets the next source go, so only this order can finish.
-        let all = gather(held(a, b, c), |so_far| {
+        let all = gather(held(a, b, c), Duration::from_millis(20), |so_far| {
             seen.push((so_far.has_logs(), so_far.codex_resets.is_some(), so_far.claude_live.is_some()));
             held_back.pop();
         });
@@ -456,8 +574,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn answers_that_beat_the_logs_are_shown_once_and_complete() {
-        let (go, wait) = channel::<()>();
+    fn whatever_beats_a_slow_scan_is_shown_without_it() {
+        // Claude's logs and one provider are slow. Codex's logs and the other
+        // provider are shown without them, and then each as it lands.
+        let ((logs, a), (codex, b)) = (channel::<()>(), channel::<()>());
+        let mut held_back = vec![codex, logs];
+        let sources = vec![
+            source(CodexUsage::default, Landed::CodexLogs),
+            source(move || { let _ = a.recv(); ClaudeUsage::default() }, Landed::ClaudeLogs),
+            source(move || { let _ = b.recv(); codex_answer(1.0) }, Landed::CodexLive),
+            source(|| vec![account("home", Some(1.0))], Landed::ClaudeLive),
+            source(|| Some(banked()), Landed::CodexResets),
+        ];
+        let mut last = (false, false);
+        let all = gather(sources, Duration::from_millis(20), |so_far| {
+            assert!(!so_far.is_complete());
+            last = (so_far.codex_live.is_some(), so_far.claude_logs.is_some());
+            if so_far.codex_logs.is_some() && so_far.claude_live.is_some() && so_far.codex_resets.is_some() {
+                held_back.pop();
+            }
+        });
+        assert!(last == (false, true) || last == (true, false));
+        assert!(all.is_complete() && !all.into_usage(None).partial);
+    }
+
+    #[test]
+    fn a_round_that_comes_in_together_is_shown_once() {
+        // However the threads fall, nothing goes quiet for long enough to be
+        // worth a drawing of its own. Only the logs are, if they come first.
+        let ((go, wait), mut shown) = (channel::<()>(), 0);
         let sources = vec![
             source(move || { let _ = wait.recv(); CodexUsage::default() }, Landed::CodexLogs),
             source(ClaudeUsage::default, Landed::ClaudeLogs),
@@ -465,10 +610,11 @@ pub(crate) mod tests {
             source(Vec::new, Landed::ClaudeLive),
             source(move || { drop(go); None }, Landed::CodexResets),
         ];
-        // Codex's logs come last by a wide margin or by none; either way there
-        // is no telling anyone about a round before its logs are in.
-        let all = gather(sources, |so_far| assert!(so_far.has_logs()));
-        assert!(all.is_complete() && !all.into_usage(None).partial);
+        gather(sources, Duration::from_secs(60), |so_far| {
+            assert!(so_far.has_logs());
+            shown += 1;
+        });
+        assert!(shown <= 1);
     }
 
     #[test]
@@ -480,7 +626,7 @@ pub(crate) mod tests {
             source(Vec::new, Landed::ClaudeLive),
             source(|| None, Landed::CodexResets),
         ];
-        let usage = gather(sources, |_| {}).into_usage(None);
+        let usage = gather(sources, SETTLE, |_| {}).into_usage(None);
         assert!(!usage.partial && !usage.codex.live);
         assert_eq!(usage.codex.health.source, DataSource::Unavailable);
     }

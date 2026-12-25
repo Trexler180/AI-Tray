@@ -66,6 +66,16 @@ pub struct History {
     pub history_health: DataHealth,
 }
 
+impl History {
+    /// Before the logs have been read. Its zeroes are not a finding.
+    pub fn loading() -> Self {
+        Self {
+            history_health: DataHealth::loading(),
+            ..Default::default()
+        }
+    }
+}
+
 /// What some number of days came to and where it went. Rows are dearest first,
 /// and only there if anything was used.
 #[derive(Serialize, Clone, Default)]

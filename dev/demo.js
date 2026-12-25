@@ -19,6 +19,7 @@
 //   empty      neither CLI installed
 //   first-run  the setup card, with everything off
 //   connecting the logs are read and no provider has answered yet
+//   reading    the providers have answered and the logs are still being read
 //   failing    every refresh fails
 //
 // ?glass=1 previews the acrylic panel, and ?bare=1 drops the backdrop so the
@@ -154,6 +155,7 @@
   const opened = now();
   const online = scene !== "offline";
   const connecting = scene === "connecting";
+  const reading = scene === "reading";
 
   const gauge = ([used, left], minutes) => ({
     used_percent: used,
@@ -291,6 +293,7 @@
     estimate: estimate(),
     history_health: health("unavailable"),
   };
+  const UNREAD = { ...NO_HISTORY, history_health: health("loading", { fetched_at: null, attempted_at: null }) };
 
   const codexHistory = history(
     11,
@@ -368,7 +371,7 @@
       updated_at: now(),
       resets: connecting ? null : { available: true, available_count: credits.length, credits },
       health: quotaHealth(),
-      ...codexHistory,
+      ...(reading ? UNREAD : codexHistory),
     };
   }
 
@@ -452,7 +455,7 @@
       quotas: first?.quotas || [],
       accounts,
       health: accounts.length ? quotaHealth() : health("unavailable"),
-      ...(accounts.length ? claudeHistory : NO_HISTORY),
+      ...(reading ? UNREAD : accounts.length ? claudeHistory : NO_HISTORY),
     };
   }
 
@@ -461,7 +464,7 @@
     codex: codexUsage(),
     claude: claudeUsage(),
     generated_at: connecting ? 0 : now(),
-    partial: connecting,
+    partial: connecting || reading,
     revision: ++revision,
     error: null,
   });

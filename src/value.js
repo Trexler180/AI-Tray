@@ -8,6 +8,7 @@
 import { esc } from "./shared.js";
 import { dayName, dayShort, modelName, shareText, tokens, usd, usdShort } from "./format.js";
 import { openIcon } from "./icons.js";
+import { isLoading } from "./health.js";
 
 const SCOPES = [
   { id: "today", label: "Today", days: 1 },
@@ -195,6 +196,9 @@ function details(usage, at, by, names) {
 
 // `names` maps an account id to the label it goes by.
 export function valueCard({ usage, tone, scope = "today", by = "projects", open = false, names = {} }) {
+  if (isLoading(usage.history_health))
+    return `<section class="card value ${tone}"><div class="card-hd"><h2>API value</h2></div>
+      <p class="note">Reading the session logs…</p></section>`;
   const at = SCOPES.find((s) => s.id === scope) || SCOPES[0];
   const tiles = SCOPES.map(({ id, label }) => {
     const { cost, tokens: used } = usage[id] || {};

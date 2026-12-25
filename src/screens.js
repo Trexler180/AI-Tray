@@ -193,11 +193,11 @@ function welcome() {
 // ---------- Overview ----------
 const providerMark = (provider) => `<span class="mark ${provider}">${providerIcon(provider, 14)}</span>`;
 
-// A card's way through to its own tab, carrying today's figure.
-const cardLink = (tab, cost) =>
+// A card's way through to its own tab, carrying today's figure once it is known.
+const cardLink = (tab, usage) =>
   `<button type="button" class="more" data-goto="${tab}" data-tip="${esc(
     `Today at API prices\nNot a bill. Open ${tab === "codex" ? "Codex" : "Claude"} for the rest.`
-  )}">${usd(cost)} today ${nextIcon(11)}</button>`;
+  )}">${isLoading(usage.history_health) ? "reading logs" : `${usd(usage.today.cost)} today`} ${nextIcon(11)}</button>`;
 
 const resetsPill = (tab, count, detail) =>
   count
@@ -226,7 +226,7 @@ function codexCard(cx) {
   return `<section class="card" data-key="codex">
     <div class="card-hd">${providerMark("codex")}<h2>Codex</h2>
       ${tags(cx.health, cx.plan_type && pill(cx.plan_type), resetsPill("codex", resets.length, "Refills your limits at once"))}
-      ${cardLink("codex", cx.today.cost)}</div>
+      ${cardLink("codex", cx)}</div>
     ${windowMeters(windows, "codex", (w) => w.brief)}
     ${reserve?.drained ? `<p class="note">${esc(reserveStatus(reserve))}</p>` : ""}
     ${cx.available ? "" : `<p class="note">No Codex sessions on this machine yet.</p>`}
@@ -262,7 +262,7 @@ function claudeCard(cl, accounts) {
   return `<section class="card" data-key="claude">
     <div class="card-hd">${providerMark("claude")}<h2>Claude</h2>
       ${multi || !accounts.length ? "" : tags(accounts[0].health, resets(accounts[0]))}
-      ${cardLink("claude", cl.today.cost)}</div>
+      ${cardLink("claude", cl)}</div>
     ${blocks || notLive()}
   </section>`;
 }
@@ -313,11 +313,14 @@ export function overview() {
   const claude = claudeInPanel();
   // Adds up what's on this screen: a provider that is hidden here shouldn't be
   // quietly inside its total.
-  const today = (codex ? cx.today.cost : 0) + (claude ? cl.today.cost : 0);
+  const counted = [codex && cx, claude && cl].filter(Boolean);
+  const today = counted.reduce((sum, usage) => sum + usage.today.cost, 0);
+  // Part of a total would read as the whole of it.
+  const reading = counted.some((usage) => isLoading(usage.history_health));
   // "API value" and never just "today": a bare dollar figure up here reads as a
   // bill, which is the one thing it isn't.
   const value = pill(
-    `${usd(today)} API value`,
+    reading ? "reading logs" : `${usd(today)} API value`,
     "",
     "Today at API prices\nWhat these tokens would have cost through the API, from the logs on this machine. Not your subscription bill."
   );
@@ -326,6 +329,8 @@ export function overview() {
       head: head("Overview"),
       body: empty("Every account is hidden here", "Turn one back on in Settings → Accounts."),
     };
+  // Neither is missing until its logs and its provider have both been heard from.
+  if (!cx.available && !cl.available && (reading || isLoading(cx.health))) return loadingScreen();
   if (!cx.available && !cl.available)
     return {
       head: head("Overview"),
@@ -438,7 +443,7 @@ export function codexScreen() {
     return {
       head: head("Codex"),
       body: loading
-        ? empty("Loading Codex", "Waiting for the live numbers.")
+        ? empty("Loading Codex", "Waiting for its logs and the live numbers.")
         : empty("No Codex sessions found", "Looked in <code>~/.codex/sessions</code>."),
     };
   const reserve = codexReserve(cx);
@@ -471,7 +476,9 @@ export function claudeScreen() {
   if (!cl.available)
     return {
       head: head("Claude"),
-      body: empty("No Claude data", "Sign in with Claude Code, or check <code>~/.claude</code>."),
+      body: isLoading(cl.history_health)
+        ? empty("Loading Claude", "Reading the session logs.")
+        : empty("No Claude data", "Sign in with Claude Code, or check <code>~/.claude</code>."),
     };
   const accounts = shownClaudeAccounts();
   const multi = accounts.length > 1;
