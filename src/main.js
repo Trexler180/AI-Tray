@@ -184,12 +184,14 @@ const SPIN_MS = 700;
 let collecting = null; // the collection in flight, if there is one
 let spinTimer = 0;
 
-function refresh() {
-  collecting ||= collect().finally(() => (collecting = null));
+// `everything` is for when someone asks: every log gets looked at, where the rest
+// of the time that is only done every few minutes.
+function refresh(everything = false) {
+  collecting ||= collect(everything).finally(() => (collecting = null));
   return collecting;
 }
 
-async function collect() {
+async function collect(everything) {
   const started = Date.now();
   clearTimeout(spinTimer);
   state.spinning = true;
@@ -206,7 +208,7 @@ async function collect() {
     })
     .catch(() => {});
   try {
-    state.data = await invoke("get_usage");
+    state.data = await invoke("get_usage", { everything });
     state.refreshFailed = false;
   } catch (error) {
     // Old numbers beat none, as long as they're marked as old.
@@ -457,7 +459,7 @@ async function removeFolder(id) {
 // Looked up by the `data-` attribute on the nearest thing pressed that has one.
 // Each gets that attribute's value and the element it was on.
 const PRESS = {
-  refresh: () => refresh(),
+  refresh: () => refresh(true),
   goto: (tab) => switchTab(tab),
   tab: (tab) => switchTab(tab),
 
@@ -733,7 +735,7 @@ document.addEventListener("keydown", (event) => {
   };
   if (typed && key === "Enter") return run(TYPED[typed[0]].enter);
   if (key === "Escape") return run(back);
-  if (key === "F5" || (ctrlKey && key.toLowerCase() === "r")) return run(refresh);
+  if (key === "F5" || (ctrlKey && key.toLowerCase() === "r")) return run(() => refresh(true));
   if (ctrlKey && key === ",") return run(() => switchTab("settings"));
   // The rest of what a browser would do with a key — print, find, save, view
   // source — has no business in a panel.
@@ -786,7 +788,7 @@ listen("refresh", () => {
   app.classList.add("opening");
   refresh();
 });
-listen("refresh-now", refresh);
+listen("refresh-now", () => refresh(true));
 // A collection the panel didn't ask for has finished: the log watcher's, or the
 // background poll's. Its snapshot is already there to be had, so asking the
 // providers again would only be asking twice.
@@ -866,4 +868,4 @@ load("get_start_on_login", (v) => (state.startOnLogin = v));
 load("get_tray_settings", (v) => (state.trayIcon = v.icon || state.trayIcon));
 // How far back "recent" goes is in here, so it comes before the first question
 // about recent use.
-loadWidgetSettings().then(refresh);
+loadWidgetSettings().then(() => refresh());

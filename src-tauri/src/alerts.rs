@@ -1,3 +1,4 @@
+use crate::history;
 use crate::models::{ClaudeAccountUsage, CodexResets, Gauge, QuotaWindow, ResetCredit, Usage};
 use chrono::Utc;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
@@ -581,6 +582,10 @@ impl AlertState {
                 RecursiveMode::NonRecursive
             };
             if watcher.watch(&path, mode).is_ok() {
+                if path.is_dir() {
+                    // Nothing was said of what got here before the watcher.
+                    history::look_at(path.clone());
+                }
                 watched.insert(path);
             }
         }
@@ -591,6 +596,11 @@ pub fn start_usage_watcher(app: &AppHandle) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let watcher = RecommendedWatcher::new(
         move |result| {
+            // Noted here, and not where they are received: those that arrive
+            // during a pause are thrown away there.
+            if let Ok(event) = &result {
+                history::note_event(event);
+            }
             let _ = tx.send(result);
         },
         Config::default(),
@@ -689,7 +699,7 @@ pub fn refresh_for_alerts(app: AppHandle) {
     };
 
     tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(crate::collect_usage_sync).await;
+        let result = tauri::async_runtime::spawn_blocking(|| crate::collect_usage_sync(false)).await;
         let state = app.state::<AlertState>();
         state.refresh_inflight.store(false, Ordering::SeqCst);
         let Ok(usage) = result else { return };

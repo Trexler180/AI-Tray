@@ -6,23 +6,46 @@
 //! then on only what was added to it is read. `claude.rs` and `codex.rs` say
 //! which files there are and what a line means; `value.rs` adds it all up.
 //!
+//! Finding out *what* was added is the dear part: it takes opening every log
+//! there is, and a year of them is tens of thousands. So most passes are quick
+//! ones, which ask only after the logs written to in the last day and those the
+//! file watcher named. The watcher can miss things, and says nothing of a log
+//! that is written to without being closed, so every few minutes a full pass
+//! asks after them all. See `Index::update`.
+//!
 //! The index is saved as well, so that a restart doesn't read everything again.
 //! That is all the saved copy is for: an old one only costs reading what was
 //! logged since, so it is written now and then rather than after every message.
 
+use crate::alerts::Provider;
 use crate::history_cache;
-use crate::models::{DataHealth, DataSource};
+use crate::models::{DataHealth, DataSource, History};
+use crate::value::{self, Calendar};
+use notify::event::{EventKind, ModifyKind};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use walkdir::WalkDir;
 
 /// A file untouched for longer than this holds nothing inside the month that is
 /// shown. A day of slack covers something logged just before its last write.
 const MAX_FILE_AGE: Duration = Duration::from_secs(31 * 86_400);
+/// A log written to within this long is asked after on every pass, whether or
+/// not the watcher mentions it.
+const ACTIVE_FOR: Duration = Duration::from_secs(86_400);
+/// How long quick passes will do before a full one is due. Together with the
+/// half minute or so between passes, this is the longest that a change nothing
+/// pointed to can go unnoticed: an old session taken up again by a CLI that
+/// keeps its log open, or a new one the watcher missed. Short of the background
+/// poll's five minutes, so with nothing going on each poll is a full pass.
+const FULL_EVERY: Duration = Duration::from_secs(270);
+/// More paths than this waiting to be looked at, and they are let go: the next
+/// full pass finds whatever they were.
+const MAX_HEARD: usize = 4096;
 /// How long a changed index can go unsaved...
 const SAVE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// ...unless this much was read since, which would be a nuisance to repeat.
@@ -134,6 +157,76 @@ pub trait Log {
     /// Take what matters from one complete line. Nothing about the line is
     /// certain: it may not be JSON, or not of a kind that says anything.
     fn read_line(line: &[u8], page: &mut Page<Self::State>);
+
+    /// What the index knows the file at `path` by, if it is this kind of log.
+    fn key(path: &Path) -> Option<String>;
+}
+
+/// A folder that logs are kept in, however deep, and the number of its root.
+pub type Folder = (PathBuf, usize);
+
+/// Paths the file watcher named that no pass has looked at yet.
+static HEARD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn heard() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    HEARD.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Have the next pass look at `path`, and at everything in it if it's a folder.
+pub fn look_at(path: PathBuf) {
+    let mut heard = heard();
+    if heard.len() >= MAX_HEARD {
+        heard.clear();
+    }
+    heard.insert(path);
+}
+
+/// Pick out what matters from something the file watcher saw. That is anything
+/// about a log, and whatever is new by its name: a folder moved into place is
+/// one event, with nothing said of the logs in it.
+pub fn note_event(event: &notify::Event) {
+    let new = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    for path in &event.paths {
+        if new
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+        {
+            look_at(path.clone());
+        }
+    }
+}
+
+/// Take what was heard about `folders`, leaving the rest to whom it concerns.
+fn take_heard(folders: &[Folder]) -> BTreeSet<PathBuf> {
+    let mut heard = heard();
+    let (ours, rest): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut *heard)
+        .into_iter()
+        .partition(|path| folders.iter().any(|(folder, _)| path.starts_with(folder)));
+    *heard = rest;
+    ours
+}
+
+/// A log by where it is, not looked at yet.
+#[derive(Clone)]
+struct Place {
+    path: PathBuf,
+    key: String,
+    root: usize,
+}
+
+/// Every log that `walk` comes across.
+fn places<L: Log>(walk: WalkDir, root: usize) -> impl Iterator<Item = Place> {
+    walk.into_iter()
+        .filter_map(Result::ok)
+        .filter_map(move |entry| {
+            let key = L::key(entry.path())?;
+            let path = entry.into_path();
+            Some(Place { path, key, root })
+        })
 }
 
 /// What reading a file fills in.
@@ -194,22 +287,20 @@ pub struct LogFile {
 }
 
 impl LogFile {
-    /// `key` is what the index knows the file by. Nothing comes back for a file
-    /// that is gone, or too old to matter.
+    /// Nothing comes back for a file that is gone, or too old to matter.
     ///
     /// The size and time are asked of the file itself, not taken from the folder
     /// listing it was found in. Windows only brings a listing up to date when a
     /// file is closed or asked about, and Codex keeps its log open for as long
     /// as the session runs, so going by the listing misses everything so far.
-    pub fn stat(path: PathBuf, key: String, root: usize) -> Option<Self> {
+    fn stat(place: Place) -> Option<Self> {
+        let Place { path, key, root } = place;
         let metadata = fs::metadata(&path).ok()?;
         let modified = metadata.modified().ok()?;
         if !metadata.is_file() || modified < SystemTime::now() - MAX_FILE_AGE {
             return None;
         }
-        let modified_ms = modified
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+        let modified_ms = unix_ms(modified);
         Some(Self {
             path,
             key,
@@ -218,6 +309,11 @@ impl LogFile {
             modified_ms,
         })
     }
+}
+
+fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// How a pass went.
@@ -312,6 +408,21 @@ pub struct Index<L: Log> {
     unsaved: u64,
     saved_at: Option<Instant>,
     save_error: Option<String>,
+    /// Where the last full pass looked, and when it began.
+    folders: Vec<Folder>,
+    full_at: Option<Instant>,
+    /// The logs written to lately, as of the last pass.
+    active: Vec<Place>,
+    /// Nothing in `records` is from before this.
+    since: i64,
+    /// What `records` came to when last added up, until one of them changes.
+    summed: Option<Summed>,
+}
+
+struct Summed {
+    calendar: Calendar,
+    accounts: Vec<String>,
+    history: History,
 }
 
 impl<L: Log> Index<L> {
@@ -324,6 +435,11 @@ impl<L: Log> Index<L> {
             unsaved: 0,
             saved_at: None,
             save_error: None,
+            folders: Vec::new(),
+            full_at: None,
+            active: Vec::new(),
+            since: i64::MIN,
+            summed: None,
         }
     }
 
@@ -340,33 +456,167 @@ impl<L: Log> Index<L> {
         self.records.values()
     }
 
-    /// Bring the index in line with `files`, which is everything there is, and
-    /// drop what happened before `since`.
-    pub fn scan(&mut self, files: Vec<LogFile>, since: i64) -> Stats {
+    /// What the records come to, added up again only if something changed: a
+    /// record, the day, or the accounts they are split by.
+    pub fn history(
+        &mut self,
+        provider: Provider,
+        accounts: Vec<String>,
+        calendar: Calendar,
+    ) -> History {
+        if let Some(summed) = &self.summed {
+            if summed.calendar == calendar && summed.accounts == accounts {
+                return summed.history.clone();
+            }
+        }
+        let history = value::add_up(provider, self.records(), &accounts, &calendar);
+        self.summed = Some(Summed {
+            calendar,
+            accounts,
+            history: history.clone(),
+        });
+        history
+    }
+
+    /// Bring the index in line with the logs in `folders`, and drop what
+    /// happened before `since`.
+    ///
+    /// This is a quick pass unless `everything` is asked for, the folders are
+    /// not the ones looked in before, a log went missing, or the last full pass
+    /// was a while ago.
+    pub fn update(&mut self, folders: &[Folder], since: i64, everything: bool) -> Stats {
         self.load();
+        // Taken before looking, so that whatever changes meanwhile is heard of
+        // again and looked at next time.
+        let changed = take_heard(folders);
+        let quick = !everything
+            && self.folders == folders
+            && self.full_at.is_some_and(|at| at.elapsed() < FULL_EVERY);
+        if quick {
+            if let Some(files) = self.lately(changed) {
+                return self.read(files, since);
+            }
+        }
+        self.folders = folders.to_vec();
+        self.full_at = Some(Instant::now());
+        let files = folders
+            .iter()
+            .flat_map(|(folder, root)| places::<L>(WalkDir::new(folder), *root))
+            .filter_map(LogFile::stat)
+            .collect();
+        self.scan(files, since)
+    }
+
+    /// The logs that a quick pass looks at: those being written to, and what
+    /// the watcher `changed`. None at all if one that is known has gone. It may
+    /// only have moved, and just a full pass can tell where to.
+    fn lately(&self, changed: BTreeSet<PathBuf>) -> Option<Vec<LogFile>> {
+        let mut wanted: BTreeMap<_, _> = self
+            .active
+            .iter()
+            .map(|place| (place.key.clone(), place.clone()))
+            .collect();
+        for path in changed {
+            for (folder, root) in &self.folders {
+                if !path.starts_with(folder) {
+                    continue;
+                }
+                match L::key(&path) {
+                    // Not walked to, since one that has gone has to count.
+                    Some(key) => {
+                        let (path, root) = (path.clone(), *root);
+                        wanted.insert(key.clone(), Place { path, key, root });
+                    }
+                    None => {
+                        // A full pass follows no links but the folder itself.
+                        let walk = WalkDir::new(&path).follow_root_links(path == *folder);
+                        let found = places::<L>(walk, *root);
+                        wanted.extend(found.map(|place| (place.key.clone(), place)));
+                    }
+                }
+            }
+        }
+        let mut files = Vec::with_capacity(wanted.len());
+        for (key, place) in wanted {
+            match LogFile::stat(place) {
+                Some(file) => files.push(file),
+                None if self.records.contains_key(&key) => return None,
+                None => {}
+            }
+        }
+        Some(files)
+    }
+
+    /// Bring the index in line with `files`, which is everything there is.
+    fn scan(&mut self, files: Vec<LogFile>, since: i64) -> Stats {
+        let here: HashSet<&str> = files.iter().map(|file| file.key.as_str()).collect();
+        let known = self.records.len();
+        let old = unix_ms(SystemTime::now() - MAX_FILE_AGE);
+        let mut lost = false;
+        self.records.retain(|key, record| {
+            let found = here.contains(key.as_str());
+            lost |= !found && record.modified_ms >= old;
+            found
+        });
+        if self.records.len() != known {
+            self.changed = true;
+            self.summed = None;
+        }
+        if lost {
+            // Deleted, or its folder couldn't be listed just now. In case it's
+            // back in a moment, the next pass looks everywhere again.
+            self.full_at = None;
+        }
+        self.read(files, since)
+    }
+
+    /// Read what is new in `files`, and take the other records as they are.
+    fn read(&mut self, files: Vec<LogFile>, since: i64) -> Stats {
+        let lately = unix_ms(SystemTime::now() - ACTIVE_FOR);
+        self.active = files
+            .iter()
+            .filter(|file| file.modified_ms >= lately)
+            .map(|file| Place {
+                path: file.path.clone(),
+                key: file.key.clone(),
+                root: file.root,
+            })
+            .collect();
+        if since != self.since {
+            for record in self.records.values_mut() {
+                let before = record.events.len();
+                record.events.retain(|event| event.ts >= since);
+                self.changed |= record.events.len() != before;
+            }
+            self.since = since;
+        }
+
         let mut stats = Stats::default();
-        let mut here = HashSet::with_capacity(files.len());
+        let mut behind = 0;
         let mut jobs = Vec::new();
         for file in files {
-            here.insert(file.key.clone());
             match self.records.get_mut(&file.key) {
                 Some(record)
                     if (record.size, record.modified_ms) == (file.size, file.modified_ms) =>
                 {
-                    record.root = file.root;
-                    stats.unchanged += 1;
+                    if record.root != file.root {
+                        record.root = file.root;
+                        self.summed = None;
+                    }
                 }
                 // Longer than it was, so only the end is new. The same length at
                 // another time means it was rewritten.
                 Some(record) if file.size > record.size && file.size >= record.offset => {
+                    behind += 1;
                     jobs.push(Job::rest(file, record));
                 }
-                _ => jobs.push(Job::whole(file)),
+                known => {
+                    behind += u64::from(known.is_some());
+                    jobs.push(Job::whole(file));
+                }
             }
         }
-        let known = self.records.len();
-        self.records.retain(|key, _| here.contains(key));
-        self.changed |= self.records.len() != known;
+        stats.unchanged = (self.records.len() as u64).saturating_sub(behind);
 
         let asked = jobs.len() as u64;
         for job in read_all::<L>(jobs) {
@@ -378,11 +628,6 @@ impl<L: Log> Index<L> {
         // time because its size and time still don't match.
         stats.failed = asked - stats.read;
 
-        for record in self.records.values_mut() {
-            let before = record.events.len();
-            record.events.retain(|event| event.ts >= since);
-            self.changed |= record.events.len() != before;
-        }
         let waited = self.saved_at.is_none_or(|at| at.elapsed() >= SAVE_EVERY);
         if waited || self.unsaved >= SAVE_AFTER {
             self.save();
@@ -402,7 +647,8 @@ impl<L: Log> Index<L> {
             Some(record) if !whole => record.events,
             _ => Vec::new(),
         };
-        events.extend(page.events);
+        let since = self.since;
+        events.extend(page.events.into_iter().filter(|event| event.ts >= since));
         self.records.insert(
             file.key,
             Record {
@@ -417,6 +663,7 @@ impl<L: Log> Index<L> {
             },
         );
         self.changed = true;
+        self.summed = None;
     }
 
     /// How the last pass went, for Settings → Advanced.
@@ -520,8 +767,9 @@ fn read_all<L: Log>(mut jobs: Vec<Job<L::State>>) -> Vec<Job<L::State>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{NaiveDate, TimeZone, Utc};
+    use notify::Watcher;
     use std::io::Write;
-    use std::path::Path;
 
     /// A log of `ts id input` lines, remembering how many it has read.
     struct Plain;
@@ -530,6 +778,11 @@ mod tests {
         const NAME: &'static str = "plain";
         const VERSION: u32 = 1;
         type State = u32;
+
+        fn key(path: &Path) -> Option<String> {
+            let log = path.extension()? == "jsonl";
+            log.then(|| path.file_name().unwrap().to_string_lossy().into_owned())
+        }
 
         fn read_line(line: &[u8], page: &mut Page<u32>) {
             page.state += 1;
@@ -586,7 +839,39 @@ mod tests {
             let key = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
             paths
                 .into_iter()
-                .filter_map(|path| LogFile::stat(path.clone(), key(&path), 0))
+                .filter_map(|path| {
+                    let (key, root) = (key(&path), 0);
+                    LogFile::stat(Place { path, key, root })
+                })
+                .collect()
+        }
+
+        /// Make it so that `name` was last written to `days` ago.
+        fn age(&self, name: &str, days: u64) {
+            let file = File::options().write(true).open(self.path(name)).unwrap();
+            let then = SystemTime::now() - Duration::from_secs(days * 86_400);
+            file.set_modified(then).unwrap();
+        }
+
+        /// Tell of a change to `name`, as the watcher would.
+        fn tell(&self, name: &str) {
+            look_at(self.path(name));
+        }
+
+        fn update(&self, index: &mut Index<Plain>) -> Stats {
+            index.update(&[(self.0.clone(), 0)], 0, false)
+        }
+
+        /// What an index that never saw these logs before makes of them.
+        fn afresh(&self) -> Vec<u64> {
+            let mut index = Index::<Plain>::in_memory();
+            index.scan(self.found(), 0);
+            inputs(&index)
+        }
+
+        fn found(&self) -> Vec<LogFile> {
+            places::<Plain>(WalkDir::new(&self.0), 0)
+                .filter_map(LogFile::stat)
                 .collect()
         }
     }
@@ -602,6 +887,12 @@ mod tests {
             .records()
             .flat_map(|r| r.events.iter().map(|e| e.tokens.input))
             .collect()
+    }
+
+    /// Let the time pass until a full pass is due.
+    fn wait_for_full(index: &mut Index<Plain>) {
+        let at = Instant::now().checked_sub(FULL_EVERY);
+        index.full_at = Some(at.expect("a machine that has been on for minutes"));
     }
 
     fn lines_read(index: &Index<Plain>, key: &str) -> u32 {
@@ -734,6 +1025,254 @@ mod tests {
             index.scan(logs.files(), 0);
             assert_eq!(inputs(&index), expected);
         }
+    }
+
+    /// The point of a quick pass: what it costs goes by what is being written,
+    /// not by how much there is.
+    #[test]
+    fn a_quick_pass_asks_only_after_what_can_have_changed() {
+        let logs = Folder::new();
+        for i in 0..200 {
+            let name = format!("old{i}.jsonl");
+            logs.write(&name, "100 0 1\n");
+            logs.age(&name, if i < 20 { 5 } else { 60 });
+        }
+        logs.write("now.jsonl", "100 0 2\n");
+        let mut index = Index::<Plain>::in_memory();
+        assert_eq!(logs.update(&mut index).read, 21, "not those from long ago");
+
+        assert_eq!(index.lately(BTreeSet::new()).unwrap().len(), 1);
+        let heard = BTreeSet::from([logs.path("old3.jsonl"), logs.path("old100.jsonl")]);
+        assert_eq!(index.lately(heard).unwrap().len(), 2, "one is too old");
+
+        let stats = logs.update(&mut index);
+        assert_eq!((stats.read, stats.unchanged, stats.failed), (0, 21, 0));
+    }
+
+    #[test]
+    fn a_quick_pass_follows_an_active_log_without_being_told() {
+        let logs = Folder::new();
+        logs.write("a.jsonl", "100 0 1\n");
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        for i in 2..5 {
+            logs.append("a.jsonl", &format!("100 0 {i}\n"));
+            assert_eq!(logs.update(&mut index).read, 1);
+            assert_eq!(inputs(&index), logs.afresh());
+        }
+        logs.write("a.jsonl", "100 0 9\n");
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [9], "cut short and written anew");
+        fs::remove_file(logs.path("a.jsonl")).unwrap();
+        logs.update(&mut index);
+        assert!(inputs(&index).is_empty());
+    }
+
+    #[test]
+    fn a_quick_pass_sees_whatever_the_watcher_names() {
+        let logs = Folder::new();
+        for name in ["a", "b", "c", "d"] {
+            let name = format!("{name}.jsonl");
+            logs.write(&name, "100 0 1\n100 0 2\n");
+            logs.age(&name, 5);
+        }
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        let mut check = |told: &[&str], what: &str| {
+            told.iter().for_each(|name| logs.tell(name));
+            logs.update(&mut index);
+            assert!(index.full_at.is_none_or(|at| at.elapsed() < FULL_EVERY));
+            assert_eq!(inputs(&index), logs.afresh(), "{what}");
+        };
+
+        logs.append("a.jsonl", "100 0 3\n");
+        check(&["a.jsonl"], "an old log grew");
+        logs.write("b.jsonl", "100 0 7\n");
+        check(&["b.jsonl"], "an old log was written anew, and is shorter");
+        logs.write("e.jsonl", "100 0 5\n");
+        check(&["e.jsonl"], "a new log");
+        fs::remove_file(logs.path("c.jsonl")).unwrap();
+        check(&["c.jsonl"], "an old log was deleted");
+        fs::rename(logs.path("d.jsonl"), logs.path("f.jsonl")).unwrap();
+        check(&["d.jsonl", "f.jsonl"], "an old log has another name");
+
+        // One event for the folder is all there is.
+        let elsewhere = Folder::new();
+        fs::create_dir_all(elsewhere.path("in/deep")).unwrap();
+        elsewhere.write("in/deep/g.jsonl", "100 0 8\n");
+        elsewhere.age("in/deep/g.jsonl", 3);
+        fs::rename(elsewhere.path("in"), logs.path("moved")).unwrap();
+        check(&["moved"], "a folder was moved here with a log in it");
+    }
+
+    /// Whatever the watcher misses has to turn up all the same, in time.
+    #[test]
+    fn what_nobody_told_of_waits_for_a_full_pass() {
+        let logs = Folder::new();
+        logs.write("a.jsonl", "100 0 1\n");
+        logs.age("a.jsonl", 5);
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+
+        logs.append("a.jsonl", "100 0 2\n");
+        logs.write("b.jsonl", "100 0 3\n");
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [1]);
+        wait_for_full(&mut index);
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [1, 2, 3]);
+
+        logs.write("c.jsonl", "100 0 4\n");
+        index.update(&[(logs.0.clone(), 0)], 0, true);
+        assert_eq!(inputs(&index), [1, 2, 3, 4], "asked for everything");
+    }
+
+    /// A session from weeks ago, taken up again by a CLI that keeps its log
+    /// open. Neither the folder listing nor the watcher has to say a thing.
+    #[test]
+    fn an_old_log_held_open_is_found_by_a_full_pass_and_then_followed() {
+        let logs = Folder::new();
+        logs.write("a.jsonl", "100 0 1\n");
+        logs.age("a.jsonl", 40);
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        assert!(inputs(&index).is_empty());
+
+        let mut open = File::options()
+            .append(true)
+            .open(logs.path("a.jsonl"))
+            .unwrap();
+        writeln!(open, "100 0 2").unwrap();
+        wait_for_full(&mut index);
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [1, 2]);
+        for i in 3..6 {
+            writeln!(open, "100 0 {i}").unwrap();
+            assert_eq!(logs.update(&mut index).read, 1);
+        }
+        assert_eq!(inputs(&index), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_new_log_held_open_is_followed_from_the_start() {
+        let logs = Folder::new();
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        let mut open = File::create(logs.path("a.jsonl")).unwrap();
+        logs.tell("a.jsonl");
+        for i in 1..4 {
+            writeln!(open, "100 0 {i}").unwrap();
+            logs.update(&mut index);
+            assert_eq!(inputs(&index), (1..=i).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn an_account_folder_that_comes_or_goes_is_noticed_at_once() {
+        let (one, two) = (Folder::new(), Folder::new());
+        one.write("a.jsonl", "100 0 1\n");
+        two.write("b.jsonl", "100 0 2\n");
+        two.age("b.jsonl", 5);
+        let mut index = Index::<Plain>::in_memory();
+        one.update(&mut index);
+        assert_eq!(inputs(&index), [1]);
+
+        index.update(&[(two.0.clone(), 0), (one.0.clone(), 1)], 0, false);
+        assert_eq!(inputs(&index), [1, 2]);
+        let roots: Vec<_> = index.records().map(|record| record.root).collect();
+        assert_eq!(roots, [1, 0], "and the numbers of the others move up");
+        one.update(&mut index);
+        assert_eq!(inputs(&index), [1]);
+    }
+
+    /// Say a network drive that dropped out for a moment.
+    #[test]
+    fn a_folder_that_was_away_is_looked_for_on_the_next_pass() {
+        let logs = Folder::new();
+        fs::create_dir(logs.path("in")).unwrap();
+        logs.write("in/a.jsonl", "100 0 1\n");
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+
+        let elsewhere = Folder::new();
+        fs::rename(logs.path("in"), elsewhere.path("in")).unwrap();
+        logs.update(&mut index);
+        assert!(inputs(&index).is_empty());
+        fs::rename(elsewhere.path("in"), logs.path("in")).unwrap();
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [1]);
+    }
+
+    /// At midnight every total changes while the logs do not.
+    #[test]
+    fn a_new_day_adds_up_again_and_drops_what_left_the_month() {
+        let day = |n: u32| NaiveDate::from_ymd_opt(2026, 3, n).unwrap();
+        let start = |day: NaiveDate| {
+            let midnight = day.and_hms_opt(0, 0, 0).unwrap();
+            Utc.from_utc_datetime(&midnight).timestamp()
+        };
+        let logs = Folder::new();
+        let first = Calendar::ending(day(30), start).start();
+        let late = start(day(30)) + 86_399;
+        logs.write("a.jsonl", &format!("{first} 0 1\n{late} 0 2\n"));
+        let folders = [(logs.0.clone(), 0)];
+        let mut index = Index::<Plain>::in_memory();
+        let mut totals = |today: u32| {
+            let calendar = Calendar::ending(day(today), start);
+            index.update(&folders, calendar.start(), false);
+            let history = index.history(Provider::Claude, Vec::new(), calendar);
+            (history.today.tokens, history.month.tokens, inputs(&index))
+        };
+        assert_eq!(totals(30), (2, 3, vec![1, 2]));
+        assert_eq!(totals(30), (2, 3, vec![1, 2]));
+        assert_eq!(totals(31), (0, 2, vec![2]));
+    }
+
+    #[test]
+    fn totals_are_added_up_again_only_when_something_changed() {
+        let logs = Folder::new();
+        logs.write("a.jsonl", "100 0 1\n");
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        index.history(Provider::Claude, Vec::new(), Calendar::now());
+        logs.update(&mut index);
+        assert!(index.summed.is_some());
+        logs.append("a.jsonl", "100 0 2\n");
+        logs.update(&mut index);
+        assert!(index.summed.is_none(), "a log grew");
+        index.history(Provider::Claude, Vec::new(), Calendar::now());
+        fs::remove_file(logs.path("a.jsonl")).unwrap();
+        logs.update(&mut index);
+        assert!(index.summed.is_none(), "a log went");
+    }
+
+    /// The real watcher, as far as the next pass.
+    #[test]
+    fn what_the_watcher_sees_reaches_the_next_pass() {
+        let logs = Folder::new();
+        logs.write("a.jsonl", "100 0 1\n");
+        logs.age("a.jsonl", 5);
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        let mut watcher = notify::recommended_watcher(|event: notify::Result<notify::Event>| {
+            note_event(&event.unwrap());
+        })
+        .unwrap();
+        watcher
+            .watch(&logs.0, notify::RecursiveMode::Recursive)
+            .unwrap();
+
+        logs.append("a.jsonl", "100 0 2\n");
+        fs::create_dir(logs.path("in")).unwrap();
+        logs.write("in/b.jsonl", "100 0 3\n");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while inputs(&index) != [1, 2, 3] && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            logs.update(&mut index);
+        }
+        assert_eq!(inputs(&index), [1, 2, 3]);
+        let full_at = index.full_at.expect("no log went missing");
+        assert!(full_at.elapsed() < FULL_EVERY, "found by a quick pass");
     }
 
     #[test]
