@@ -16,7 +16,7 @@ use crate::models::Usage;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
 const CACHE_NAME: &str = "windows";
 const CACHE_VERSION: u32 = 1;
@@ -93,20 +93,74 @@ pub struct Observation {
     pub used: f64,
 }
 
-/// The record, loaded on first use. A poisoned lock is recovered rather than
+/// The record as this run of the app has it.
+struct Store {
+    history: WindowHistory,
+    /// Whether what earlier runs recorded is in `history`. Until it is, saving
+    /// would put these few readings in place of all of those.
+    loaded: bool,
+    /// Whether there is something in `history` that isn't on disk.
+    unsaved: bool,
+}
+
+impl Store {
+    /// Fetch what earlier runs recorded, and add what this one has so far.
+    fn load(&mut self) {
+        match history_cache::load_kept::<WindowHistory>(CACHE_NAME, CACHE_VERSION) {
+            Ok(earlier) => {
+                self.loaded = true;
+                if let Some(earlier) = earlier {
+                    let since = std::mem::replace(&mut self.history, earlier);
+                    add(&mut self.history, &since);
+                }
+            }
+            Err(error) => eprintln!("window history can't be read yet: {error}"),
+        }
+    }
+}
+
+/// The record, loaded on first use, or as soon as it can be if something else
+/// had hold of the file then. A poisoned lock is recovered rather than
 /// propagated: the record is still coherent, and losing the timeline for the
 /// rest of the session would be worse than continuing with it.
-fn store() -> MutexGuard<'static, WindowHistory> {
-    static STORE: OnceLock<Mutex<WindowHistory>> = OnceLock::new();
-    STORE
-        .get_or_init(|| {
-            Mutex::new(history_cache::load::<WindowHistory>(
-                CACHE_NAME,
-                CACHE_VERSION,
-            ))
-        })
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+fn store() -> MutexGuard<'static, Store> {
+    static STORE: Mutex<Store> = Mutex::new(Store {
+        history: WindowHistory {
+            series: Vec::new(),
+            recording_since: None,
+        },
+        loaded: false,
+        unsaved: false,
+    });
+    let mut store = STORE.lock().unwrap_or_else(|error| error.into_inner());
+    if !store.loaded {
+        store.load();
+    }
+    store
+}
+
+/// Take the readings in `since` as if they were being made now, after those in
+/// `history`, so that a window running all the while stays one window.
+fn add(history: &mut WindowHistory, since: &WindowHistory) {
+    for series in &since.series {
+        for instance in &series.instances {
+            for sample in &instance.samples {
+                let reading = Observation {
+                    key: series.key.clone(),
+                    provider: series.provider.clone(),
+                    account: series.account.clone(),
+                    account_label: series.account_label.clone(),
+                    window: series.window.clone(),
+                    label: series.label.clone(),
+                    group: series.group.clone(),
+                    window_minutes: series.window_minutes,
+                    end: instance.end,
+                    used: sample.used,
+                };
+                apply(history, &[reading], sample.at);
+            }
+        }
+    }
 }
 
 /// Sample every live window in a snapshot. Called from the one place every
@@ -148,12 +202,14 @@ pub fn record(usage: &Usage) {
     }
 
     let now = Utc::now().timestamp();
-    let mut history = store();
-    if !apply(&mut history, &observations, now) {
+    let mut store = store();
+    store.unsaved |= apply(&mut store.history, &observations, now);
+    if !store.loaded || !store.unsaved {
         return;
     }
-    if let Err(error) = history_cache::save(CACHE_NAME, CACHE_VERSION, &*history) {
-        eprintln!("window history save failed: {error}");
+    match history_cache::save(CACHE_NAME, CACHE_VERSION, &store.history) {
+        Ok(()) => store.unsaved = false,
+        Err(error) => eprintln!("window history save failed: {error}"),
     }
 }
 
@@ -291,7 +347,7 @@ fn prune(history: &mut WindowHistory, now: i64) {
 }
 
 pub fn history() -> WindowHistory {
-    store().clone()
+    store().history.clone()
 }
 
 /// Quota spent on one window over a recent stretch, in the same percent-of-
@@ -319,7 +375,7 @@ const STRETCH_LIMIT: i64 = 2;
 
 /// Recent spend for every window on record, keyed the same way the series are.
 pub fn recent(minutes: i64) -> HashMap<String, RecentBurn> {
-    recent_in(&store(), minutes, Utc::now().timestamp())
+    recent_in(&store().history, minutes, Utc::now().timestamp())
 }
 
 /// Only rises count, the same reasoning the timeline's burn strip uses: a
@@ -395,9 +451,16 @@ fn with_window_start(instance: &WindowInstance, from: i64) -> Vec<Sample> {
     samples
 }
 
+/// Forget it all. If the file can't be removed, the record stays as it was.
 pub fn clear() -> std::io::Result<()> {
-    *store() = WindowHistory::default();
-    history_cache::clear(CACHE_NAME)
+    let mut store = store();
+    history_cache::clear(CACHE_NAME)?;
+    *store = Store {
+        history: WindowHistory::default(),
+        loaded: true,
+        unsaved: false,
+    };
+    Ok(())
 }
 
 #[cfg(test)]
@@ -668,5 +731,243 @@ mod tests {
         assert!(instance.samples.len() <= MAX_SAMPLES);
         assert_eq!(instance.samples.first().unwrap().at, 0);
         assert_eq!(instance.samples.last().unwrap().at, last.at);
+    }
+}
+
+/// What becomes of the saved record when the app starts. It is read once per
+/// run, so each of these starts a run of its own: the test binary again, on the
+/// same test, with a home folder that has a record in it.
+#[cfg(test)]
+mod startup {
+    use super::*;
+    use crate::models::{CodexUsage, Gauge, QuotaWindow};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const READINGS: usize = 200;
+
+    /// Run `then` as the app, just started, with `saved` as the file it left.
+    fn start(test: &str, saved: Option<&[u8]>, then: impl FnOnce(&Path)) {
+        const RUN: &str = "AI_USAGE_STARTUP_TEST";
+        if std::env::var(RUN).is_ok_and(|name| name == test) {
+            return then(&history_cache::cache_path(CACHE_NAME).unwrap());
+        }
+        let home = std::env::temp_dir().join(format!("ai-usage-start-{}", uuid::Uuid::new_v4()));
+        let folder = home.join("AI Usage Tray");
+        fs::create_dir_all(&folder).unwrap();
+        if let Some(saved) = saved {
+            fs::write(folder.join("windows-history-cache.json"), saved).unwrap();
+        }
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("windows_history::startup::{test}"))
+            .env("AI_USAGE_HOME", &home)
+            .env(RUN, test)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(home);
+        let said = [run.stdout, run.stderr].concat();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&said));
+    }
+
+    /// A weekly window read two hundred times, up to 40%, and how it's saved.
+    fn earlier() -> Vec<u8> {
+        let mut history = WindowHistory::default();
+        let now = Utc::now().timestamp();
+        for i in 0..READINGS {
+            let at = now - (READINGS - i) as i64 * 600;
+            let used = 40.0 * (i + 1) as f64 / READINGS as f64;
+            apply(&mut history, &[reading(now, used)], at);
+        }
+        assert_eq!(readings(&history).len(), READINGS);
+        history_cache::encode(&history, CACHE_VERSION).unwrap()
+    }
+
+    fn reading(now: i64, used: f64) -> Observation {
+        Observation {
+            key: "codex||weekly".into(),
+            provider: "codex".into(),
+            account: String::new(),
+            account_label: "Codex".into(),
+            window: "weekly".into(),
+            label: "Weekly".into(),
+            group: "weekly".into(),
+            window_minutes: 10_080,
+            end: now + 86_400,
+            used,
+        }
+    }
+
+    /// A refresh that finds the same window at `used` percent.
+    fn refresh(used: f64) {
+        let gauge = Gauge {
+            used_percent: used,
+            window_minutes: 10_080,
+            resets_at: Some(Utc::now().timestamp() + 86_400),
+            resets_in: None,
+        };
+        let weekly = QuotaWindow {
+            id: "weekly".into(),
+            label: "Weekly".into(),
+            group: "weekly".into(),
+            gauge,
+            ..Default::default()
+        };
+        record(&Usage {
+            codex: CodexUsage {
+                live: true,
+                quotas: vec![weekly],
+                ..Default::default()
+            },
+            claude: Default::default(),
+            generated_at: 0,
+            error: None,
+        });
+    }
+
+    fn readings(history: &WindowHistory) -> Vec<f64> {
+        let instances = history.series.iter().flat_map(|series| &series.instances);
+        let samples = instances.flat_map(|instance| &instance.samples);
+        samples.map(|sample| sample.used).collect()
+    }
+
+    fn saved(file: &Path) -> Vec<f64> {
+        let body = fs::read(file).unwrap();
+        readings(&history_cache::decode(&body, CACHE_VERSION).expect("a record that can be read"))
+    }
+
+    fn files(file: &Path) -> Vec<PathBuf> {
+        let folder = fs::read_dir(file.parent().unwrap()).unwrap();
+        folder.map(|entry| entry.unwrap().path()).collect()
+    }
+
+    /// Start on a file that can't be made sense of: it is still there afterwards,
+    /// byte for byte, and new readings are recorded all the same.
+    fn keeps(test: &str, damaged: &[u8]) {
+        start(test, Some(damaged), |file| {
+            let damaged = fs::read(file).unwrap();
+            refresh(50.0);
+            refresh(60.0);
+            let kept = files(file)
+                .iter()
+                .any(|path| fs::read(path).unwrap() == damaged);
+            assert!(kept, "the damaged record was written over");
+            assert_eq!(saved(file), [50.0, 60.0]);
+            assert_eq!(files(file).len(), 2, "and is kept once");
+
+            clear().unwrap();
+            assert!(files(file).is_empty(), "forgetting it means all of it");
+            refresh(70.0);
+            assert_eq!(saved(file), [70.0]);
+        });
+    }
+
+    #[test]
+    fn a_record_cut_short_is_kept() {
+        let body = earlier();
+        keeps("a_record_cut_short_is_kept", &body[..body.len() - 1]);
+    }
+
+    #[test]
+    fn a_record_full_of_zeros_is_kept() {
+        let zeros = vec![0; earlier().len()];
+        keeps("a_record_full_of_zeros_is_kept", &zeros);
+    }
+
+    /// Say a nightly's, after going back to the release before it.
+    #[test]
+    fn a_record_from_another_version_is_kept() {
+        let body = history_cache::encode(&vec!["who knows"], CACHE_VERSION + 1).unwrap();
+        keeps("a_record_from_another_version_is_kept", &body);
+    }
+
+    #[test]
+    fn a_first_run_starts_a_record() {
+        start("a_first_run_starts_a_record", None, |file| {
+            assert!(history().series.is_empty());
+            refresh(50.0);
+            assert_eq!(saved(file), [50.0]);
+            assert_eq!(files(file).len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_good_record_is_carried_on() {
+        start("a_good_record_is_carried_on", Some(&earlier()), |file| {
+            refresh(50.0);
+            assert_eq!(saved(file).len(), READINGS + 1);
+            assert_eq!(files(file).len(), 1);
+        });
+    }
+
+    /// Open `file` the way a backup or a virus scanner might, letting others do
+    /// only what `share` says.
+    #[cfg(windows)]
+    fn hold(file: &Path, share: u32) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(share).open(file).unwrap()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_record_another_program_has_locked_is_carried_on_afterwards() {
+        let test = "a_record_another_program_has_locked_is_carried_on_afterwards";
+        start(test, Some(&earlier()), |file| {
+            let before = fs::read(file).unwrap();
+            let held = hold(file, 0);
+            refresh(50.0);
+            refresh(55.0);
+            assert_eq!(readings(&history()), [50.0, 55.0], "what there is so far");
+            clear().expect_err("it can't be forgotten either");
+            drop(held);
+            assert!(fs::read(file).unwrap() == before, "untouched meanwhile");
+
+            refresh(60.0);
+            let now = saved(file);
+            assert_eq!(now.len(), READINGS + 3, "the earlier readings are gone");
+            assert_eq!(now[READINGS - 1..], [40.0, 50.0, 55.0, 60.0]);
+            assert_eq!(readings(&history()), now);
+            assert_eq!(history().series[0].instances.len(), 1, "still one window");
+            assert_eq!(files(file).len(), 1);
+        });
+    }
+
+    /// What was read while it was locked is saved even if nothing changes after.
+    #[test]
+    #[cfg(windows)]
+    fn readings_from_while_it_was_locked_are_saved() {
+        let test = "readings_from_while_it_was_locked_are_saved";
+        start(test, Some(&earlier()), |file| {
+            let held = hold(file, 0);
+            refresh(50.0);
+            drop(held);
+            assert_eq!(readings(&history()).len(), READINGS + 1);
+            refresh(50.0);
+            assert_eq!(saved(file).len(), READINGS + 1);
+        });
+    }
+
+    /// Damaged, and open in a program that lets it be read but not moved.
+    #[test]
+    #[cfg(windows)]
+    fn a_damaged_record_that_cannot_be_moved_is_left_alone() {
+        let test = "a_damaged_record_that_cannot_be_moved_is_left_alone";
+        let body = earlier();
+        start(test, Some(&body[..body.len() / 2]), |file| {
+            const READ: u32 = 1;
+            let damaged = fs::read(file).unwrap();
+            let held = hold(file, READ);
+            refresh(50.0);
+            assert!(fs::read(file).unwrap() == damaged);
+            drop(held);
+            refresh(60.0);
+            let kept = files(file)
+                .iter()
+                .any(|path| fs::read(path).unwrap() == damaged);
+            assert!(kept, "the damaged record was written over");
+            assert_eq!(saved(file), [50.0, 60.0]);
+        });
     }
 }
