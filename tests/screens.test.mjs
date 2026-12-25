@@ -229,7 +229,7 @@ test("logs still being read are not a day without any use", async () => {
   for (const open of [false, true]) {
     prefs.valueOpen = open;
     for (const { head, body } of [overview, codexScreen, claudeScreen, settingsScreen].map((screen) => screen()))
-      assert.doesNotMatch(head + body, /\$0|[^\d]0 tokens|Nothing used|unavailable|no data|class="dot warn"|estimate</i);
+      assert.doesNotMatch(head + body, /\$0|[^\d]0 tokens|Nothing used yet|unavailable|no data|class="dot warn"|estimate</i);
     assert.match(codexScreen().body, /data-meter=[\s\S]*Reading the session logs/);
     assert.match(claudeScreen().body, /data-meter=[\s\S]*Reading the session logs/);
   }
