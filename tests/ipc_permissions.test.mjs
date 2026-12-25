@@ -82,6 +82,18 @@ for (const { capability, files } of WINDOWS) {
   });
 }
 
+test("no window is made at login, and each one there can be has its permissions", () => {
+  const { windows } = JSON.parse(read("src-tauri/tauri.conf.json")).app;
+  const granted = WINDOWS.flatMap(
+    ({ capability }) => JSON.parse(read(`src-tauri/capabilities/${capability}.json`)).windows
+  );
+  assert.deepEqual(windows.map((w) => w.label).sort(), granted.sort());
+  for (const { label, create, visible } of windows) {
+    assert.equal(create, false, `${label} would cost its memory from the start`);
+    assert.equal(visible, false, `${label} would be seen before its page is drawn`);
+  }
+});
+
 test("the widget can't reach anything that spends, installs or reconfigures", () => {
   const granted = grantedAppPermissions("widget");
   for (const command of [

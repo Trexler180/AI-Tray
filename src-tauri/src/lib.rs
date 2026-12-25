@@ -9,6 +9,7 @@ mod history_cache;
 mod http;
 mod live;
 mod models;
+mod on_demand;
 mod pricing;
 mod resets;
 mod startup;
@@ -23,6 +24,7 @@ mod windows_history;
 use alerts::{AlertOptions, AlertState, NotificationSettings};
 use updates::{UpdateSettings, UpdateSnapshot, UpdateState};
 use models::{ClaudeAccountUsage, DataSource, Usage};
+use on_demand::{Ask, Click, Destination, Opening};
 use windows_history::{RecentBurn, WindowHistory};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -56,6 +58,23 @@ struct Layout {
     /// to go back to. Being wide also suspends hiding when the focus leaves.
     wide_from: Option<i32>,
 }
+
+/// The panel's window, which is only there around the times it's looked at.
+struct PanelOpening(Mutex<Opening>);
+
+/// Whether the panel has been made since the app started. See `make_panel`.
+struct MadeBefore(AtomicBool);
+
+/// Whether the pointer is on the tray icon.
+struct OverIcon(AtomicBool);
+
+/// How long the panel's page gets to say it's ready before it is shown as it is.
+const PAGE_PATIENCE: Duration = Duration::from_secs(5);
+/// How often a hidden panel's time is looked at.
+const KEEPER_TICK: Duration = Duration::from_secs(10);
+/// How long the pointer has to stay on the tray icon to look like a click
+/// coming. Crossing it on the way to the clock is quicker than this.
+const HOVER: Duration = Duration::from_millis(100);
 
 impl Panel {
     /// Never held across a call to the window, which may have to wait for a
@@ -517,7 +536,8 @@ fn toggle_limit_alerts(app: &tauri::AppHandle) {
 /// itself afterwards, so the spent credit disappears without a second
 /// collection started from here.
 #[tauri::command]
-async fn consume_codex_reset(credit_id: String) -> Result<(), String> {
+async fn consume_codex_reset(app: tauri::AppHandle, credit_id: String) -> Result<(), String> {
+    let _spending = Spending::new(app);
     tauri::async_runtime::spawn_blocking(move || resets::consume_codex_reset(&credit_id))
         .await
         .map_err(|e| e.to_string())?
@@ -528,7 +548,12 @@ async fn consume_codex_reset(credit_id: String) -> Result<(), String> {
 /// outcome (`reset`, `nothingToReset`, `alreadyRedeemed`, `noCredit`) for the
 /// panel to report; the panel refreshes afterwards.
 #[tauri::command]
-async fn consume_claude_reset(account_id: String, credit_id: String) -> Result<String, String> {
+async fn consume_claude_reset(
+    app: tauri::AppHandle,
+    account_id: String,
+    credit_id: String,
+) -> Result<String, String> {
+    let _spending = Spending::new(app);
     tauri::async_runtime::spawn_blocking(move || {
         resets::consume_claude_reset(&account_id, &credit_id).map(str::to_string)
     })
@@ -634,7 +659,7 @@ fn clear_window_history() -> Result<(), String> {
 /// clock when there was none. It is always kept inside the work area, so a click
 /// on the taskbar rests it just above the bar, and a bar along the top or a side
 /// needs nothing of its own.
-fn position_window(window: &tauri::WebviewWindow, click: Option<PhysicalPosition<f64>>) {
+fn position_window(window: &tauri::WebviewWindow, click: Click) {
     let monitor = click
         .and_then(|p| window.monitor_from_point(p.x, p.y).ok().flatten())
         .or_else(|| window.current_monitor().ok().flatten());
@@ -650,12 +675,199 @@ fn position_window(window: &tauri::WebviewWindow, click: Option<PhysicalPosition
     put(window, room.open_at(click, room.size(WIDTH, height)));
 }
 
-fn toggle_window(app: &tauri::AppHandle, click: Option<PhysicalPosition<f64>>) {
+fn opening(app: &tauri::AppHandle) -> std::sync::MutexGuard<'_, Opening> {
+    let state = app.state::<PanelOpening>().inner();
+    state.0.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The panel's window, if there is one to use. If there isn't, the panel opens by
+/// itself, over `click`, as soon as there is and its page is ready.
+fn panel_window(app: &tauri::AppHandle, click: Click) -> Option<tauri::WebviewWindow> {
+    let ask = opening(app).ask(click);
+    match ask {
+        Ask::Ready => return app.get_webview_window("main"),
+        Ask::Make => make_panel(app),
+        Ask::Wait => {}
+    }
+    None
+}
+
+/// The page goes back to where it was, unless the app has only just started.
+/// Being dropped while hidden is not something the user did, or should notice.
+fn make_panel(app: &tauri::AppHandle) {
+    let before = app.state::<MadeBefore>().0.swap(true, Ordering::Relaxed);
+    on_demand::make(app, "main", before.then_some("index.html#again"), panel_made);
+}
+
+/// The pointer has come to rest on the tray icon, and a click usually follows.
+/// Starting now takes some of the wait out of it. Without a click the panel is
+/// dropped again shortly after.
+fn expect_click(app: &tauri::AppHandle) {
+    app.state::<OverIcon>().0.store(true, Ordering::Relaxed);
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(HOVER);
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if app.state::<OverIcon>().0.load(Ordering::Relaxed) && opening(&app).expect() {
+                make_panel(&app);
+            }
+        });
+    });
+}
+
+/// Hide the panel, which also starts its time running out.
+fn put_away(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    set_shown(window, false);
+    opening(app).hidden(Instant::now());
+}
+
+/// Drops the panel's window once it has been hidden for long enough. It comes
+/// back on the next click, for the wait of a first one.
+fn start_panel_keeper(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(KEEPER_TICK);
+        if !opening(&app).has_outstayed(Instant::now()) {
+            continue;
+        }
+        // Settled on the main thread, where clicks arrive too: whichever is
+        // first, the other finds it done.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || drop_panel(&handle));
+    });
+}
+
+fn drop_panel(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
+    let in_use = window.is_visible().unwrap_or(true)
+        || app.state::<Panel>().is_wide()
+        || app.state::<UpdateState>().is_busy();
+    if in_use || !opening(app).has_outstayed(Instant::now()) {
+        return;
+    }
+    if window.destroy().is_ok() {
+        opening(app).closing();
+    }
+}
+
+/// The panel's window has been destroyed, by `drop_panel` or with Alt+F4.
+fn panel_gone(app: &tauri::AppHandle) {
+    // The next one starts out in the usual layout.
+    app.state::<Panel>().layout().wide_from = None;
+    let again = opening(app).gone();
+    if again {
+        make_panel(app);
+    }
+}
+
+/// Kept while a reset is being spent, so that the panel is there to say how it
+/// went.
+struct Spending(tauri::AppHandle);
+
+impl Spending {
+    fn new(app: tauri::AppHandle) -> Self {
+        opening(&app).hold();
+        Self(app)
+    }
+}
+
+impl Drop for Spending {
+    fn drop(&mut self) {
+        opening(&self.0).release(Instant::now());
+    }
+}
+
+/// The panel's window exists, hidden and with its page still to load.
+fn panel_made(app: &tauri::AppHandle, window: Option<tauri::WebviewWindow>) {
+    let Some(window) = window else {
+        opening(app).gone();
+        return;
+    };
+    // The window starts out hidden, and its page should know.
+    put_away(app, &window);
+    // Glassy backdrop: acrylic blur tinted to the theme. If the OS refuses, the
+    // frontend keeps its solid background instead.
+    let glassy = apply_glass(&window, window.theme().ok());
+    app.state::<Glass>().0.store(glassy, Ordering::Relaxed);
+    if glassy {
+        round_native_corners(&window);
+    }
+
+    let w = window.clone();
+    let handle = app.clone();
+    window.on_window_event(move |event| match event {
+        // The panel's CSS follows the theme by itself; the native tint under it
+        // has to be told.
+        WindowEvent::ThemeChanged(theme) => {
+            if handle.state::<Glass>().0.load(Ordering::Relaxed) {
+                apply_glass(&w, Some(*theme));
+            }
+        }
+        // Hide when the popover loses focus, like a native menu-bar panel. The
+        // wide timeline is meant to be read alongside other windows, so it
+        // stays put until it's closed.
+        WindowEvent::Focused(false) if !handle.state::<Panel>().is_wide() => {
+            *handle.state::<HideGuard>().0.lock().unwrap() = Some(Instant::now());
+            put_away(&handle, &w);
+        }
+        _ => {}
+    });
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(PAGE_PATIENCE);
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let click = opening(&app).overdue();
+            open_as_asked(&app, click);
+        });
+    });
+}
+
+/// The panel's page has drawn what there is to see and is listening.
+///
+/// Async only to be off the main thread, so that what follows is queued there
+/// and doesn't show and focus a web view from inside its own message.
+#[tauri::command]
+async fn panel_ready(app: tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let click = opening(&handle).listening();
+        open_as_asked(&handle, click);
+        send_to_destination(&handle);
+    });
+}
+
+fn open_as_asked(app: &tauri::AppHandle, asked: Option<Click>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    match asked {
+        Some(click) => reveal_panel(app, &window, click),
+        // On screen already, from before its page could hear that it was. That
+        // is what sets it to fetching.
+        None if window.is_visible().unwrap_or(false) => {
+            let _ = window.emit("refresh", ());
+        }
+        None => {}
+    }
+}
+
+fn send_to_destination(app: &tauri::AppHandle) {
+    let destination = opening(app).destination();
+    if let (Some((event, what)), Some(window)) = (destination, app.get_webview_window("main")) {
+        let _ = window.emit(event, what);
+    }
+}
+
+fn toggle_window(app: &tauri::AppHandle, click: Click) {
+    let Some(window) = panel_window(app, click) else {
+        return;
+    };
     if window.is_visible().unwrap_or(false) {
-        set_shown(&window, false);
+        put_away(app, &window);
         collapse_panel(app);
         return;
     }
@@ -671,21 +883,24 @@ fn toggle_window(app: &tauri::AppHandle, click: Option<PhysicalPosition<f64>>) {
 
 /// Open the panel and leave it open, for the tray menu's items: unlike a click
 /// on the icon, picking "Settings…" while the panel is up must not close it.
-fn show_panel(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
-    let window = app.get_webview_window("main")?;
-    if !window.is_visible().unwrap_or(false) {
-        reveal_panel(app, &window, None);
-    } else {
-        let _ = window.set_focus();
+fn show_panel(app: &tauri::AppHandle, destination: Option<Destination>) {
+    opening(app).head_for(destination);
+    if let Some(window) = panel_window(app, None) {
+        if !window.is_visible().unwrap_or(false) {
+            reveal_panel(app, &window, None);
+        } else {
+            let _ = window.set_focus();
+        }
+        send_to_destination(app);
     }
-    Some(window)
 }
 
 fn reveal_panel(
     app: &tauri::AppHandle,
     window: &tauri::WebviewWindow,
-    click: Option<PhysicalPosition<f64>>,
+    click: Click,
 ) {
+    opening(app).shown();
     position_window(window, click);
     set_shown(window, true);
     let _ = window.set_focus();
@@ -714,7 +929,7 @@ fn open_panel(app: tauri::AppHandle) {
 /// Close the panel from inside, for Esc. It has no title bar to do it from.
 #[tauri::command]
 fn hide_panel(app: tauri::AppHandle, window: tauri::WebviewWindow) {
-    set_shown(&window, false);
+    put_away(&app, &window);
     collapse_panel(&app);
 }
 
@@ -747,6 +962,9 @@ pub fn run() {
             height: MAX_HEIGHT,
             wide_from: None,
         })))
+        .manage(PanelOpening(Mutex::new(Opening::default())))
+        .manage(MadeBefore(AtomicBool::new(false)))
+        .manage(OverIcon(AtomicBool::new(false)))
         .manage(widget::WidgetState::load())
         .manage(visibility::VisibilityState::load())
         .manage(tray::TrayState::load())
@@ -775,6 +993,7 @@ pub fn run() {
             install_update,
             open_panel,
             hide_panel,
+            panel_ready,
             startup::get_start_on_login,
             startup::set_start_on_login,
             tray::get_tray_settings,
@@ -837,8 +1056,14 @@ pub fn run() {
                     // Not "refresh": that one also means "just shown", and
                     // replays the panel's opening animation.
                     "refresh" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.emit("refresh-now", ());
+                        let listening = opening(app).is_listening();
+                        match app.get_webview_window("main").filter(|_| listening) {
+                            Some(w) => {
+                                let _ = w.emit("refresh-now", ());
+                            }
+                            // No page to do it, but the icon, its menu and the
+                            // widget show the numbers too.
+                            None => alerts::refresh_for_alerts(app.clone()),
                         }
                     }
                     "check_updates" => {
@@ -847,21 +1072,13 @@ pub fn run() {
                             updates::check(&handle, true).await;
                         });
                     }
-                    "open" => {
-                        show_panel(app);
-                    }
-                    "settings" => {
-                        if let Some(w) = show_panel(app) {
-                            let _ = w.emit("goto", "settings");
-                        }
-                    }
+                    "open" => show_panel(app, None),
+                    "settings" => show_panel(app, Some(("goto", "settings".into()))),
                     // Spending a reset stays a two-step choice made in the
                     // panel: this only takes you to the confirm.
                     "use_reset" => {
                         let key = app.state::<tray::TrayState>().pending_reset();
-                        if let (Some(w), Some(key)) = (show_panel(app), key) {
-                            let _ = w.emit("use-reset", key);
-                        }
+                        show_panel(app, key.map(|key| ("use-reset", key)));
                     }
                     "toggle_widget" => {
                         let on = app.state::<widget::WidgetState>().enabled();
@@ -870,68 +1087,25 @@ pub fn run() {
                     "toggle_alerts" => toggle_limit_alerts(app),
                     _ => {}
                 })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         position,
                         ..
-                    } = event
-                    {
-                        toggle_window(tray.app_handle(), Some(position));
+                    } => toggle_window(tray.app_handle(), Some(position)),
+                    TrayIconEvent::Enter { .. } => expect_click(tray.app_handle()),
+                    TrayIconEvent::Leave { .. } => {
+                        tray.app_handle().state::<OverIcon>().0.store(false, Ordering::Relaxed);
                     }
+                    _ => {}
                 })
                 .build(app)?;
             tray::refresh(app.handle());
+            start_panel_keeper(app.handle().clone());
 
-            // Hide when the popover loses focus, like a native menu-bar panel.
-            if let Some(window) = app.get_webview_window("main") {
-                // The window starts out hidden, and its page should know.
-                set_shown(&window, false);
-                // Glassy backdrop: acrylic blur tinted to the theme. If the OS
-                // refuses, the frontend keeps its solid background instead.
-                let glassy = apply_glass(&window, window.theme().ok());
-                app.state::<Glass>().0.store(glassy, Ordering::Relaxed);
-                if glassy {
-                    round_native_corners(&window);
-                }
-
-                let w = window.clone();
-                let handle = app.handle().clone();
-                window.on_window_event(move |event| {
-                    // The panel's CSS follows the theme by itself; the native
-                    // tint under it has to be told.
-                    if let WindowEvent::ThemeChanged(theme) = event {
-                        if handle.state::<Glass>().0.load(Ordering::Relaxed) {
-                            apply_glass(&w, Some(*theme));
-                        }
-                    }
-                    if let WindowEvent::Focused(false) = event {
-                        // The wide timeline is meant to be read alongside
-                        // other windows, so it stays put until it's closed.
-                        if handle.state::<Panel>().is_wide() {
-                            return;
-                        }
-                        *handle.state::<HideGuard>().0.lock().unwrap() = Some(Instant::now());
-                        set_shown(&w, false);
-                    }
-                });
-            }
-
-            // The taskbar widget: shown only if the user switched it on, and
-            // kept on the strip by its own ticker.
-            if let Some(window) = app.get_webview_window("widget") {
-                window.on_window_event(move |event| {
-                    // The hook's callback holds the HWND in a static; clear it
-                    // rather than leave it pointing at a handle Windows is free
-                    // to hand to someone else. Position is not tracked here —
-                    // the widget drives its own moves, so nothing else can put
-                    // it somewhere it doesn't belong.
-                    if let WindowEvent::Destroyed = event {
-                        widget::forget_window();
-                    }
-                });
-            }
+            // The taskbar widget: made and shown only if the user switched it
+            // on, and kept on the strip by its own ticker.
             widget::apply(app.handle());
             // Installed on the main thread: the hook is out-of-context, so its
             // callback arrives through this thread's message queue.
@@ -946,6 +1120,17 @@ pub fn run() {
             // Keep running in the tray when the window is closed, but let an
             // explicit Quit (which sets this flag) actually exit.
             match event {
+                // Heard here and not from the window itself, because only by now
+                // is its name free for the next one.
+                tauri::RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. }
+                    if !app.state::<Quitting>().0.load(Ordering::Relaxed) =>
+                {
+                    match label.as_str() {
+                        "main" => panel_gone(app),
+                        "widget" => widget::window_gone(app),
+                        _ => {}
+                    }
+                }
                 tauri::RunEvent::ExitRequested { api, .. } => {
                     if !app.state::<Quitting>().0.load(Ordering::Relaxed) {
                         api.prevent_exit();

@@ -225,6 +225,11 @@ impl UpdateState {
         self.inflight.store(false, Ordering::SeqCst);
     }
 
+    /// Whether a check or an install is going on right now.
+    pub fn is_busy(&self) -> bool {
+        self.inflight.load(Ordering::SeqCst)
+    }
+
     pub fn set_flag(&self, key: &str, enabled: bool) -> Result<UpdateSettings, String> {
         let updated = {
             let mut settings = self.settings.lock().unwrap();

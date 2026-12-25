@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { page } from "./dom.mjs";
-import { prefs, state } from "../src/state.js";
+import { keepPlace, prefs, returnToPlace, state } from "../src/state.js";
 import {
   claudeScreen,
   codexScreen,
@@ -214,4 +214,36 @@ test("the demo answers everything the panel and the widget ask of the app", () =
   const demo = read("dev/demo.js").match(/const commands = \{([\s\S]*?)\n {2}\};/)[1];
   const missing = registered.filter((name) => !new RegExp(`^ {4}(?:async )?${name}[(:]`, "m").test(demo));
   assert.deepEqual(missing, []);
+});
+
+test("a panel made again is where the last one was, without its open questions", (t) => {
+  const kept = {};
+  globalThis.localStorage = {
+    getItem: (name) => kept[name] ?? null,
+    setItem: (name, value) => void (kept[name] = String(value)),
+  };
+  const start = { ...state };
+  t.after(() => {
+    delete globalThis.localStorage;
+    Object.assign(state, start);
+  });
+  // Nothing kept, or nothing that can be read: it opens as the first one does.
+  returnToPlace();
+  kept.place = "{oops";
+  returnToPlace();
+  assert.equal(state.tab, start.tab);
+
+  Object.assign(state, {
+    tab: "settings",
+    openMeter: "codex||session",
+    addingFolder: { draft: "D:\\half a pa" },
+    confirmingReset: "codex:1",
+  });
+  keepPlace();
+  Object.assign(state, start);
+  returnToPlace();
+  assert.equal(state.tab, "settings");
+  assert.equal(state.openMeter, "codex||session");
+  assert.deepEqual(state.addingFolder, { draft: "D:\\half a pa" });
+  assert.equal(state.confirmingReset, start.confirmingReset);
 });

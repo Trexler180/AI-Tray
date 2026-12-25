@@ -33,6 +33,7 @@ const COMMANDS: &[&str] = &[
     "install_update",
     "open_panel",
     "hide_panel",
+    "panel_ready",
     "get_start_on_login",
     "set_start_on_login",
     "get_tray_settings",
