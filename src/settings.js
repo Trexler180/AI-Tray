@@ -4,7 +4,7 @@
 import { accountShown, claudeAccount, CODEX_ACCOUNT, esc, widgetRows } from "./shared.js";
 import { agoText, clockTime, fmtDate } from "./format.js";
 import { checkIcon, closeIcon, editIcon, minusIcon, nextIcon, openIcon, plusIcon } from "./icons.js";
-import { healthOk, healthTitle } from "./health.js";
+import { healthOk, healthTitle, isLoading } from "./health.js";
 import { meter } from "./meter.js";
 import { COMPACT_FROM } from "./screens.js";
 import {
@@ -354,7 +354,7 @@ function source(key, label, health, estimate = null, localIsNormal = false) {
       }</div>`
     : "";
   return `<div class="grp-item" data-key="${esc(key)}"><button type="button" class="grp-row" data-health-toggle="${esc(key)}" aria-expanded="${expanded}">
-      <i class="dot ${healthOk(health, localIsNormal) ? "ok" : "warn"}"></i><span class="lab">${esc(label)}</span>
+      <i class="dot ${healthOk(health, localIsNormal) ? "ok" : isLoading(health) ? "" : "warn"}"></i><span class="lab">${esc(label)}</span>
       <span class="src">${esc(healthTitle(health))}</span><span class="turn">${openIcon(12)}</span></button>${detail}</div>`;
 }
 

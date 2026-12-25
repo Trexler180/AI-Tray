@@ -3,6 +3,7 @@ mod alerts;
 mod auth;
 mod claude;
 mod codex;
+mod collect;
 mod forecast;
 mod history;
 mod history_cache;
@@ -22,7 +23,7 @@ mod windows_history;
 
 use alerts::{AlertOptions, AlertState, NotificationSettings};
 use updates::{UpdateSettings, UpdateSnapshot, UpdateState};
-use models::{ClaudeAccountUsage, DataSource, Usage};
+use models::Usage;
 use windows_history::{RecentBurn, WindowHistory};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -331,110 +332,14 @@ fn register_notification_aumid(identifier: &str, display_name: &str) {
 #[cfg(not(windows))]
 fn register_notification_aumid(_identifier: &str, _display_name: &str) {}
 
-/// Gather all usage data. Heavy file IO and the network calls run off the UI
-/// thread, and independently of each other so one slow source can't stall the
-/// rest.
-pub(crate) fn collect_usage_sync() -> Usage {
-    let (mut codex, mut claude, codex_live, claude_accounts, codex_resets) =
-        std::thread::scope(|s| {
-            let a = s.spawn(codex::collect);
-            let b = s.spawn(claude::collect);
-            let c = s.spawn(live::codex_live);
-            let d = s.spawn(live::claude_live_accounts);
-            let e = s.spawn(resets::codex_resets);
-            (
-                a.join().unwrap_or_default(),
-                b.join().unwrap_or_default(),
-                c.join().unwrap_or_default(),
-                d.join().unwrap_or_default(),
-                e.join().ok().flatten(),
-            )
-        });
-
-    // Live gauges come straight from the official usage endpoints and
-    // override the log-based estimates when reachable.
-    let (codex_live, codex_live_health) = codex_live;
-    codex.health = codex_live_health;
-    if let Some(l) = codex_live {
-        codex.available = true;
-        codex.live = true;
-        if l.plan_type.is_some() {
-            codex.plan_type = l.plan_type;
-        }
-        // Replaced wholesale, gaps included: which windows Codex enforces
-        // changes over time, and a log-derived window the endpoint no longer
-        // reports is a limit that no longer exists.
-        codex.primary = l.primary;
-        codex.secondary = l.secondary;
-        codex.quotas = l.quotas;
-    } else if !codex.quotas.is_empty() {
-        // There are numbers on show after all: the last ones the logs saw.
-        codex.health.source = DataSource::LocalLogs;
-    }
-    // Reset credits come from a separate live endpoint. Having reachable credit
-    // data also means a Codex session exists, so surface the tab even if the
-    // log scan and usage call both came up empty.
-    if let Some(r) = codex_resets {
-        if r.available {
-            codex.available = true;
-        }
-        codex.resets = Some(r);
-    }
-    // Live Claude gauges are per-account. The active account also fills the
-    // top-level gauges, so the alert windows and any single-account view keep
-    // reading `claude.five_hour`/`seven_day` unchanged. The token history on
-    // `claude` covers every account at once, split by the folder it was in.
-    if !claude_accounts.is_empty() {
-        // Having any configured account makes the Claude tab (and its folder
-        // management UI) available even before a live fetch succeeds.
-        claude.available = true;
-        if claude_accounts.iter().any(|a| a.live) {
-            claude.live = true;
-        }
-        if let Some(active) = claude_accounts.iter().find(|a| a.active) {
-            claude.health = active.health.clone();
-        }
-        if let Some(active) = claude_accounts.iter().find(|a| a.active && a.live) {
-            claude.five_hour = active.five_hour.clone();
-            claude.seven_day = active.seven_day.clone();
-            claude.seven_day_model = active.seven_day_model.clone();
-            claude.quotas = active.quotas.clone();
-        }
-        claude.accounts = claude_accounts
-            .into_iter()
-            .map(|a| ClaudeAccountUsage {
-                id: a.id,
-                label: a.label,
-                subscription_type: a.subscription_type,
-                active: a.active,
-                removable: a.removable,
-                live: a.live,
-                five_hour: a.five_hour,
-                seven_day: a.seven_day,
-                seven_day_model: a.seven_day_model,
-                quotas: a.quotas,
-                extra_usage: a.extra_usage,
-                resets: a.resets,
-                health: a.health,
-            })
-            .collect();
-    }
-
-    Usage {
-        codex,
-        claude,
-        generated_at: chrono::Utc::now().timestamp(),
-        error: None,
-    }
-}
-
 #[tauri::command]
 async fn get_usage(
     app: tauri::AppHandle,
     alerts: tauri::State<'_, AlertState>,
 ) -> Result<Usage, String> {
     let generation = alerts.next_generation();
-    let usage = tauri::async_runtime::spawn_blocking(collect_usage_sync)
+    let handle = app.clone();
+    let usage = tauri::async_runtime::spawn_blocking(move || collect::collect(&handle, generation))
         .await
         .map_err(|e| e.to_string())?;
     alerts.note_collection();
@@ -442,14 +347,17 @@ async fn get_usage(
     // The taskbar widget repaints from the cached snapshot this just replaced;
     // without the nudge it would show the older numbers until the next poll.
     let _ = app.emit("usage-updated", ());
-    Ok(usage)
+    // As it was filed, which is what the panel tells newer from older by. If a
+    // round that began after this one has finished too, that is its snapshot.
+    Ok(alerts.latest_usage().unwrap_or(usage))
 }
 
-/// Last snapshot collected by any prior refresh (watcher, ticker, or panel).
-/// Returns instantly so the UI can paint while a fresh collection runs.
+/// The newest snapshot from any refresh (watcher, ticker, or panel), including
+/// what one still running has so far. Returns instantly so the UI can paint
+/// while a fresh collection runs.
 #[tauri::command]
 fn get_cached_usage(alerts: tauri::State<'_, AlertState>) -> Option<Usage> {
-    alerts.latest_usage()
+    alerts.usage_on_show()
 }
 
 #[tauri::command]
@@ -484,8 +392,9 @@ fn set_notification_options(
 fn after_notification_change(app: &tauri::AppHandle, enabled: bool) {
     let alerts = app.state::<AlertState>();
     if enabled {
-        if let Some(usage) = alerts.latest_usage() {
-            let generation = alerts.next_generation();
+        // Under its own generation: a new one would make a collection that is
+        // running now out of date before it had finished.
+        if let Some((usage, generation)) = alerts.latest_with_generation() {
             alerts.observe_usage(app, &usage, generation);
         } else {
             alerts::refresh_for_alerts(app.clone());

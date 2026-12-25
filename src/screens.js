@@ -40,7 +40,7 @@ import {
 } from "./state.js";
 import { burndown, burndownModel } from "./burndown.js";
 import { creditsMeter, meter } from "./meter.js";
-import { healthBadge } from "./health.js";
+import { healthBadge, isLoading } from "./health.js";
 import { rangeControl, recordedInstances, timeline } from "./timeline.js";
 import { valueCard } from "./value.js";
 
@@ -233,7 +233,15 @@ function codexCard(cx) {
   </section>`;
 }
 
-const NOT_LIVE = "Live numbers unavailable. Open Claude Code signed in to this account to bring them back.";
+const notLive = (a) =>
+  `<p class="note">${
+    isLoading(a?.health)
+      ? "Loading live numbers…"
+      : "Live numbers unavailable. Open Claude Code signed in to this account to bring them back."
+  }</p>`;
+// Whether anyone on show is still to be heard from for the first time.
+const someLoading = () =>
+  (codexInPanel() && isLoading(state.data.codex.health)) || shownClaudeAccounts().some((a) => isLoading(a.health));
 
 function claudeCard(cl, accounts) {
   const multi = accounts.length > 1;
@@ -247,7 +255,7 @@ function claudeCard(cl, accounts) {
         ? // Credits stay in the account's own block: one bar after the lot would
           // read as belonging to whichever account was listed last.
           windowMeters(claudeWindows(a), "claude", (w) => w.brief) + credits(a, "Credits", true)
-        : `<p class="note">${NOT_LIVE}</p>`;
+        : notLive(a);
       return `<div class="acct" data-key="${esc(a.id)}">${name}${body}</div>`;
     })
     .join("");
@@ -255,7 +263,7 @@ function claudeCard(cl, accounts) {
     <div class="card-hd">${providerMark("claude")}<h2>Claude</h2>
       ${multi || !accounts.length ? "" : tags(accounts[0].health, resets(accounts[0]))}
       ${cardLink("claude", cl.today.cost)}</div>
-    ${blocks || `<p class="note">${NOT_LIVE}</p>`}
+    ${blocks || notLive()}
   </section>`;
 }
 
@@ -291,7 +299,7 @@ function compactRows(limits) {
       </button>`;
     })
     .join("")}</section>
-    <p class="note">Each account's tightest window, worst first.</p>`;
+    <p class="note">Each account's tightest window, worst first.${someLoading() ? " Still loading the rest." : ""}</p>`;
 }
 
 // Four accounts of full cards is where the Overview stops fitting on screen.
@@ -425,10 +433,13 @@ function limitsHead({ name = "", tagged = "", reset = null, said = "" }) {
 // ---------- provider tabs ----------
 export function codexScreen() {
   const cx = state.data.codex;
+  const loading = isLoading(cx.health);
   if (!cx.available)
     return {
       head: head("Codex"),
-      body: empty("No Codex sessions found", "Looked in <code>~/.codex/sessions</code>."),
+      body: loading
+        ? empty("Loading Codex", "Waiting for the live numbers.")
+        : empty("No Codex sessions found", "Looked in <code>~/.codex/sessions</code>."),
     };
   const reserve = codexReserve(cx);
   const windows = codexWindows(cx);
@@ -438,7 +449,9 @@ export function codexScreen() {
     head: head("Codex", (cx.plan_type ? pill(cx.plan_type) : "") + healthBadge(cx.health)),
     body: [
       staleBanner(),
-      cx.live ? "" : banner("Live numbers unavailable. These are the last ones from the session logs.", "warn"),
+      cx.live || loading
+        ? ""
+        : banner("Live numbers unavailable. These are the last ones from the session logs.", "warn"),
       `<section class="card">${limitsHead({ reset: codexReset(cx), said: codexResetSaid() })}${windowMeters(main, "codex", (w) => w.label)}${
         spare.length
           ? `${windowMeters(spare, "codex", (w) => w.label)}<p class="note">${esc(reserveStatus(reserve))}</p>`
@@ -474,7 +487,7 @@ export function claudeScreen() {
       })}${
         a.live
           ? windowMeters(claudeWindows(a), "claude", (w) => w.label) + credits(a, "Credits", true)
-          : `<p class="note">${NOT_LIVE}</p>`
+          : notLive(a)
       }</section>`
     )
     .join("");
@@ -549,7 +562,9 @@ export function windowsScreen() {
     empty:
       !codexInPanel() && !claudeInPanel()
         ? "<b>Every account is hidden here</b>Turn one back on in Settings → Accounts."
-        : "<b>No live windows</b>Sign in to Codex or Claude Code, then refresh.",
+        : someLoading()
+          ? "<b>Loading live windows</b>Waiting for the providers to answer."
+          : "<b>No live windows</b>Sign in to Codex or Claude Code, then refresh.",
   });
   return {
     head: head("Quota windows", wide ? control : "", headRight(swap)),

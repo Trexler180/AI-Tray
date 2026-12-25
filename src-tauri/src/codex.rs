@@ -255,7 +255,7 @@ fn collect_from(root: &Path, index: &mut Index<Rollouts>) -> CodexUsage {
     };
 
     // Only a month of logs is kept. Beyond that the tab still appears if the
-    // live endpoint answers, which is decided in `collect_usage_sync`.
+    // live endpoint answers, which is decided in `collect`.
     let Some(latest) = index.records().max_by_key(|record| record.modified_ms) else {
         return usage;
     };

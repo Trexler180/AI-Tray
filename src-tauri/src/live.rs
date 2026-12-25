@@ -16,7 +16,8 @@
 use crate::auth::{self, RefreshError};
 use crate::http::get_json_retrying;
 use crate::models::{
-    ClaudeResets, DataHealth, DataSource, ExtraUsage, Gauge, ModelGauge, QuotaWindow,
+    ClaudeAccountUsage, ClaudeResets, DataHealth, DataSource, ExtraUsage, Gauge, ModelGauge,
+    QuotaWindow,
 };
 use crate::util::{codex_window_meta, codex_window_meta_by_slot, human_until};
 use chrono::{DateTime, Utc};
@@ -227,26 +228,6 @@ pub struct ClaudeLive {
     pub quotas: Vec<QuotaWindow>,
     pub extra_usage: Option<ExtraUsage>,
     pub resets: Option<ClaudeResets>,
-}
-
-/// One account's live gauges, ready for the UI/alerts layer.
-pub struct ClaudeAccountLive {
-    pub id: String,
-    pub label: String,
-    pub subscription_type: Option<String>,
-    /// The built-in `~/.claude` account.
-    pub active: bool,
-    /// A user-added directory (removable); false for the built-in `~/.claude`.
-    pub removable: bool,
-    /// True when these gauges are fresh or within the stale-serve grace window.
-    pub live: bool,
-    pub five_hour: Option<Gauge>,
-    pub seven_day: Option<Gauge>,
-    pub seven_day_model: Option<ModelGauge>,
-    pub quotas: Vec<QuotaWindow>,
-    pub extra_usage: Option<ExtraUsage>,
-    pub resets: Option<ClaudeResets>,
-    pub health: DataHealth,
 }
 
 fn rfc3339_unix(v: &Value) -> Option<i64> {
@@ -505,7 +486,7 @@ fn claude_cached(
 /// Each account is a config directory: its `.credentials.json` is read, used to
 /// fetch the live gauges, and (on a 401) refreshed in place in that same file —
 /// so the CLI pointed at that directory keeps working with the rotated token.
-pub fn claude_live_accounts() -> Vec<ClaudeAccountLive> {
+pub fn claude_live_accounts() -> Vec<ClaudeAccountUsage> {
     let accounts = crate::accounts::list();
     let now = Utc::now().timestamp();
     let forced = std::mem::take(&mut *CLAUDE_FORCED.lock().unwrap_or_else(|error| error.into_inner()));
@@ -556,7 +537,7 @@ pub fn claude_live_accounts() -> Vec<ClaudeAccountLive> {
             .collect()
     });
 
-    let mut out: Vec<ClaudeAccountLive> = accounts
+    let mut out: Vec<ClaudeAccountUsage> = accounts
         .into_iter()
         .zip(paces)
         .zip(fetched)
@@ -587,7 +568,7 @@ pub fn claude_live_accounts() -> Vec<ClaudeAccountLive> {
                     )
                 })
                 .unwrap_or((None, None, None, Vec::new(), None, None));
-            ClaudeAccountLive {
+            ClaudeAccountUsage {
                 id: acct.id,
                 label: acct.label,
                 subscription_type: acct.subscription_type,
@@ -605,8 +586,31 @@ pub fn claude_live_accounts() -> Vec<ClaudeAccountLive> {
         })
         .collect();
 
-    // Default account first, then alphabetically, so the UI order is stable.
-    out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.label.cmp(&b.label)));
+    put_in_order(&mut out);
+    out
+}
+
+/// Default account first, then alphabetically, so the UI order is stable.
+fn put_in_order(accounts: &mut [ClaudeAccountUsage]) {
+    accounts.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.label.cmp(&b.label)));
+}
+
+/// The same accounts in the same order without asking anyone, for showing who
+/// they are while `claude_live_accounts` is still out.
+pub fn claude_accounts_waiting() -> Vec<ClaudeAccountUsage> {
+    let mut out: Vec<ClaudeAccountUsage> = crate::accounts::list()
+        .into_iter()
+        .map(|acct| ClaudeAccountUsage {
+            id: acct.id,
+            label: acct.label,
+            subscription_type: acct.subscription_type,
+            active: !acct.removable,
+            removable: acct.removable,
+            health: DataHealth::loading(),
+            ..Default::default()
+        })
+        .collect();
+    put_in_order(&mut out);
     out
 }
 

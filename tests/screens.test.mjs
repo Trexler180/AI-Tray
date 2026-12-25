@@ -78,7 +78,7 @@ function check({ head, body }, where) {
   }
 }
 
-const SCENES = ["busy", "calm", "out", "spent", "many", "twins", "offline", "empty", "first-run", "failing"];
+const SCENES = ["busy", "calm", "out", "spent", "many", "twins", "offline", "empty", "first-run", "connecting", "failing"];
 const SWITCHES = ["meterFillsUp", "meterMotion", "showBurnRate", "showBurnProjection", "showRecentBurn"];
 const SECTIONS = ["alerts", "display", "widget", "accounts", "advanced"];
 
@@ -196,6 +196,31 @@ test("the reset that lapses first is the one offered, unless another was asked f
   // Nothing banked is the ordinary state, and not worth a line.
   state.data.codex.resets.credits = [];
   assert.doesNotMatch(codexScreen().body, /Limits<\/h2>|data-reset-use/);
+});
+
+test("a provider still to answer is loading, not signed out", async () => {
+  await load("connecting");
+  Object.assign(prefs, { compactOverview: "off", settingsSection: "advanced", valueOpen: false });
+  const screens = [overview, codexScreen, claudeScreen, windowsScreen, settingsScreen].map((screen) => screen());
+  for (const { head, body } of screens)
+    assert.doesNotMatch(head + body, /unavailable|signed in|sign in (to|with)|no data|logs only|class="dot warn"|class="stamp"/i);
+  const [over, codex, claude, windows] = screens.map(({ body }) => body);
+  // What the logs know is there already, last known Codex limits included.
+  assert.match(over, /API value|today/);
+  assert.match(codex, /data-meter=/);
+  assert.match(claude, /Loading live numbers/);
+  assert.match(windows, /Loading live windows/);
+  // One has answered and the rest haven't.
+  state.data.codex.live = true;
+  state.data.codex.health.source = "live_api";
+  prefs.compactOverview = "on";
+  assert.match(overview().body, /Still loading the rest/);
+  // Not on this machine is only said once that is known.
+  Object.assign(state.data.codex, { available: false, live: false });
+  assert.match(codexScreen().body, /No Codex sessions found/);
+  state.data.codex.health.source = "loading";
+  assert.match(codexScreen().body, /Loading Codex/);
+  prefs.compactOverview = "auto";
 });
 
 test("before the first numbers, and without them", () => {

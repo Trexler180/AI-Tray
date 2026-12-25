@@ -18,6 +18,7 @@
 //   offline    live endpoints unreachable: old numbers, and one account with none
 //   empty      neither CLI installed
 //   first-run  the setup card, with everything off
+//   connecting the logs are read and no provider has answered yet
 //   failing    every refresh fails
 //
 // ?glass=1 previews the acrylic panel, and ?bare=1 drops the backdrop so the
@@ -152,6 +153,7 @@
   const spec = SCENES[scene] || SCENES.busy;
   const opened = now();
   const online = scene !== "offline";
+  const connecting = scene === "connecting";
 
   const gauge = ([used, left], minutes) => ({
     used_percent: used,
@@ -182,7 +184,9 @@
   });
   // Numbers fetched a while ago still count as live, with their age beside them.
   const quotaHealth = () =>
-    online
+    connecting
+      ? health("loading", { fetched_at: null, attempted_at: null })
+      : online
       ? health("live_api")
       : health("memory_cache", {
           fetched_at: now() - 11 * MIN,
@@ -191,7 +195,7 @@
           error_message: "The usage endpoint could not be reached.",
         });
   const lapsed = () =>
-    health("unavailable", {
+    connecting ? quotaHealth() : health("unavailable", {
       error_kind: "unauthorized",
       error_message: "The sign-in for this account has expired.",
     });
@@ -355,14 +359,14 @@
     const credits = Array.from({ length: Math.max(0, (c.resets || 0) - spent) }, (_, n) => credit(n + 1 + spent));
     return {
       available: true,
-      live: true,
+      live: !connecting,
       plan_type: c.plan,
       primary: quotas[0].gauge,
       secondary: quotas[1].gauge,
       quotas,
       credits: null,
       updated_at: now(),
-      resets: { available: true, available_count: credits.length, credits },
+      resets: connecting ? null : { available: true, available_count: credits.length, credits },
       health: quotaHealth(),
       ...codexHistory,
     };
@@ -384,14 +388,14 @@
         if (a.fable) quotas.push(quota("weekly_scoped:fable", "Weekly (Fable)", "weekly", a.fable, 10080, "Fable"));
         const banked = Math.max(0, (a.resets || 0) - (usedResets.has(id) ? 1 : 0));
         const lapses = opened + (a.lapses || 12 * DAY);
-        const live = online || i === 0;
+        const live = !connecting && (online || i === 0);
         if (!live)
           return {
             id,
             label: labels[id] || a.label,
             subscription_type: "max",
-            active: false,
-            removable: true,
+            active: i === 0,
+            removable: i > 0,
             live,
             five_hour: null,
             seven_day: null,
@@ -441,7 +445,7 @@
     const first = accounts[0];
     return {
       available: accounts.length > 0,
-      live: accounts.length > 0,
+      live: accounts.length > 0 && !connecting,
       five_hour: first?.five_hour || null,
       seven_day: first?.seven_day || null,
       seven_day_model: first?.seven_day_model || null,
@@ -452,10 +456,13 @@
     };
   }
 
+  let revision = 0;
   const snapshot = () => ({
     codex: codexUsage(),
     claude: claudeUsage(),
-    generated_at: now(),
+    generated_at: connecting ? 0 : now(),
+    partial: connecting,
+    revision: ++revision,
     error: null,
   });
 

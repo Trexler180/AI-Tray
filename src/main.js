@@ -16,6 +16,7 @@ import {
   windowsScreen,
 } from "./screens.js";
 import { settingsScreen } from "./settings.js";
+import { isNewer } from "./shared.js";
 import { claudeInPanel, codexInPanel, prefs, recentMinutes, setPref, state } from "./state.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -200,13 +201,15 @@ async function collect() {
   let done = false;
   invoke("get_cached_usage")
     .then((cached) => {
-      if (done || !isNewer(cached)) return;
+      if (done || !isNewer(cached, state.data)) return;
       state.data = cached;
       render();
     })
     .catch(() => {});
   try {
-    state.data = await invoke("get_usage");
+    // Until this answers, what it has so far arrives as "usage-updated".
+    const usage = await invoke("get_usage");
+    if (isNewer(usage, state.data)) state.data = usage;
     state.refreshFailed = false;
   } catch (error) {
     // Old numbers beat none, as long as they're marked as old.
@@ -222,9 +225,6 @@ async function collect() {
   }, SPIN_MS - turned);
   render();
 }
-
-const isNewer = (snapshot) =>
-  !!snapshot && (!state.data || snapshot.generated_at > state.data.generated_at);
 
 // Every collection feeds the recorder, so what the panel holds of the record is
 // a reading behind until it asks again. The recent figures are a few numbers and
@@ -787,16 +787,19 @@ listen("refresh", () => {
   refresh();
 });
 listen("refresh-now", refresh);
-// A collection the panel didn't ask for has finished: the log watcher's, or the
-// background poll's. Its snapshot is already there to be had, so asking the
-// providers again would only be asking twice.
+// A collection has something to show: one the panel didn't ask for has finished,
+// the log watcher's or the background poll's, or any of them has read the logs
+// and is waiting for a provider. The snapshot is already there to be had, so
+// asking the providers again would only be asking twice.
 listen("usage-updated", async () => {
-  if (collecting) return;
   const cached = await invoke("get_cached_usage").catch(() => null);
-  if (!isNewer(cached)) return;
+  if (!isNewer(cached, state.data)) return;
   state.data = cached;
-  state.refreshFailed = false;
-  await loadRecord();
+  // Neither a refresh that worked nor a reading for the record until it is whole.
+  if (!cached.partial) {
+    state.refreshFailed = false;
+    await loadRecord();
+  }
   render();
 });
 // Rust puts the panel back to its usual size when it hides, so the next press on

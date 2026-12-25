@@ -13,7 +13,11 @@ function ageText(seconds) {
   return `${(s / 3600).toFixed(s < 7200 ? 1 : 0)} hr`;
 }
 
+// Asked for the first time and not heard from yet, which is nobody's fault.
+export const isLoading = (health) => health?.source === "loading";
+
 export function healthTitle(health) {
+  if (isLoading(health)) return "Loading";
   if (health?.source === "live_api") return "Live API";
   if (health?.source === "memory_cache")
     return `Cached API result · ${ageText(health.stale_age_seconds)} old`;
@@ -33,6 +37,7 @@ export function healthOk(health, localIsNormal = false) {
 
 export function healthBadge(health) {
   if (healthOk(health)) return "";
+  if (isLoading(health)) return `<span class="pill">loading</span>`;
   const text =
     health?.source === "memory_cache"
       ? `cached ${ageText(health.stale_age_seconds)}`
