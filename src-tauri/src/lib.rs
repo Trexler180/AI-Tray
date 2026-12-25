@@ -333,12 +333,13 @@ fn register_notification_aumid(_identifier: &str, _display_name: &str) {}
 
 /// Gather all usage data. Heavy file IO and the network calls run off the UI
 /// thread, and independently of each other so one slow source can't stall the
-/// rest.
-pub(crate) fn collect_usage_sync() -> Usage {
+/// rest. `everything` has every log looked at, where otherwise that is only done
+/// every few minutes.
+pub(crate) fn collect_usage_sync(everything: bool) -> Usage {
     let (mut codex, mut claude, codex_live, claude_accounts, codex_resets) =
         std::thread::scope(|s| {
-            let a = s.spawn(codex::collect);
-            let b = s.spawn(claude::collect);
+            let a = s.spawn(move || codex::collect(everything));
+            let b = s.spawn(move || claude::collect(everything));
             let c = s.spawn(live::codex_live);
             let d = s.spawn(live::claude_live_accounts);
             let e = s.spawn(resets::codex_resets);
@@ -432,9 +433,10 @@ pub(crate) fn collect_usage_sync() -> Usage {
 async fn get_usage(
     app: tauri::AppHandle,
     alerts: tauri::State<'_, AlertState>,
+    everything: bool,
 ) -> Result<Usage, String> {
     let generation = alerts.next_generation();
-    let usage = tauri::async_runtime::spawn_blocking(collect_usage_sync)
+    let usage = tauri::async_runtime::spawn_blocking(move || collect_usage_sync(everything))
         .await
         .map_err(|e| e.to_string())?;
     alerts.note_collection();

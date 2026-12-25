@@ -25,6 +25,7 @@ const WEEK: usize = 7;
 const MATERIAL: f64 = 0.05;
 
 /// The local days being shown, oldest first.
+#[derive(PartialEq)]
 pub struct Calendar {
     days: Vec<NaiveDate>,
     /// When each of them starts, in unix seconds.
@@ -43,7 +44,7 @@ impl Calendar {
         })
     }
 
-    fn ending(today: NaiveDate, start: impl Fn(NaiveDate) -> i64) -> Self {
+    pub(crate) fn ending(today: NaiveDate, start: impl Fn(NaiveDate) -> i64) -> Self {
         let days: Vec<_> = (0..MONTH as i64)
             .rev()
             .map(|ago| today - Duration::days(ago))
@@ -332,7 +333,8 @@ fn overall(parts: impl Iterator<Item = (EstimateConfidence, f64, u64)>) -> Estim
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::{Index, Log, LogFile, Page, Tokens};
+    use crate::history::{Index, Log, Page, Tokens};
+    use std::path::Path;
     use EstimateConfidence::{High, Low, Medium};
 
     /// `cwd <folder>`, or `<day> <id> <model> <input> <output>`. Days are
@@ -343,6 +345,11 @@ mod tests {
         const NAME: &'static str = "plain";
         const VERSION: u32 = 1;
         type State = ();
+
+        fn key(path: &Path) -> Option<String> {
+            let log = path.extension()? == "log";
+            log.then(|| path.to_string_lossy().into_owned())
+        }
 
         fn read_line(line: &[u8], page: &mut Page<()>) {
             let line = std::str::from_utf8(line).unwrap().trim_end();
@@ -377,14 +384,14 @@ mod tests {
     /// Add up some made-up logs, each a root and what is in the file.
     fn history(provider: Provider, logs: &[(usize, &str)]) -> History {
         let folder = std::env::temp_dir().join(format!("ai-usage-value-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let files = logs.iter().enumerate().map(|(i, (root, body))| {
+        let folders = logs.iter().enumerate().map(|(i, (root, body))| {
             let path = folder.join(format!("{i:02}"));
-            std::fs::write(&path, body).unwrap();
-            LogFile::stat(path, format!("{i:02}"), *root).unwrap()
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("a.log"), body).unwrap();
+            (path, *root)
         });
         let mut index = Index::<Plain>::in_memory();
-        index.scan(files.collect(), i64::MIN);
+        index.update(&folders.collect::<Vec<_>>(), i64::MIN, true);
         let accounts = ["home", "work"].map(str::to_string);
         let history = add_up(provider, index.records(), &accounts, &calendar());
         let _ = std::fs::remove_dir_all(folder);

@@ -2,7 +2,7 @@
 //! its limits, for when the live endpoint can't be reached.
 
 use crate::alerts::Provider;
-use crate::history::{Index, Log, LogFile, Page, Tokens};
+use crate::history::{Folder, Index, Log, Page, Tokens};
 use crate::models::{CodexUsage, Gauge, QuotaWindow};
 use crate::util::{
     codex_window_meta, codex_window_meta_by_slot, human_until, json_count, json_text, unix_time,
@@ -14,7 +14,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use walkdir::WalkDir;
 
 static INDEX: Mutex<Index<Rollouts>> = Mutex::new(Index::new());
 
@@ -135,6 +134,13 @@ impl Log for Rollouts {
     const VERSION: u32 = 4;
     type State = Session;
 
+    fn key(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_str()?;
+        // Known by its name alone, which it keeps when it is archived.
+        let log = name.starts_with("rollout-") && name.ends_with(".jsonl");
+        log.then(|| name.to_string())
+    }
+
     fn read_line(line: &[u8], page: &mut Page<Session>) {
         let named = |kind: &str| memmem::find(line, kind.as_bytes()).is_some();
         if !named("\"token_count\"") && !named("\"turn_context\"") && !named("\"session_meta\"") {
@@ -217,37 +223,24 @@ fn newly_used(session: &mut Session, info: Info) -> Option<Counts> {
     Some(used).filter(|used| !used.is_empty())
 }
 
-fn logs(root: &Path) -> Vec<LogFile> {
-    let mut files = Vec::new();
-    for folder in ["sessions", "archived_sessions"] {
-        for entry in WalkDir::new(root.join(folder))
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let Some(name) = entry.file_name().to_str() else {
-                continue;
-            };
-            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
-                // Known by its name alone, which it keeps when it is archived.
-                let key = name.to_string();
-                files.extend(LogFile::stat(entry.into_path(), key, 0));
-            }
-        }
-    }
-    files
+fn folders(root: &Path) -> Vec<Folder> {
+    ["sessions", "archived_sessions"]
+        .map(|folder| (root.join(folder), 0))
+        .to_vec()
 }
 
-pub fn collect() -> CodexUsage {
+/// `everything` looks at every log there is; see `Index::update`.
+pub fn collect(everything: bool) -> CodexUsage {
     match crate::util::codex_home() {
-        Some(root) => collect_from(&root, &mut index()),
+        Some(root) => collect_from(&root, &mut index(), everything),
         None => CodexUsage::default(),
     }
 }
 
-fn collect_from(root: &Path, index: &mut Index<Rollouts>) -> CodexUsage {
+fn collect_from(root: &Path, index: &mut Index<Rollouts>, everything: bool) -> CodexUsage {
     let calendar = value::Calendar::now();
-    let stats = index.scan(logs(root), calendar.start());
-    let mut history = value::add_up(Provider::Codex, index.records(), &[], &calendar);
+    let stats = index.update(&folders(root), calendar.start(), everything);
+    let mut history = index.history(Provider::Codex, Vec::new(), calendar);
     history.history_health = index.health(&stats);
     let mut usage = CodexUsage {
         history,
@@ -362,7 +355,7 @@ mod tests {
         }
 
         fn collect(&self) -> CodexUsage {
-            collect_from(&self.0, &mut Index::in_memory())
+            collect_from(&self.0, &mut Index::in_memory(), false)
         }
     }
 
@@ -528,14 +521,32 @@ mod tests {
             + &used(150, 50);
         fs::write(&path, &body).unwrap();
         let mut index = Index::in_memory();
-        assert_eq!(collect_from(&home.0, &mut index).history.month.tokens, 150);
+        assert_eq!(
+            collect_from(&home.0, &mut index, false)
+                .history
+                .month
+                .tokens,
+            150
+        );
 
         body += &used(150, 50);
         fs::write(&path, &body).unwrap();
-        assert_eq!(collect_from(&home.0, &mut index).history.month.tokens, 150);
+        assert_eq!(
+            collect_from(&home.0, &mut index, false)
+                .history
+                .month
+                .tokens,
+            150
+        );
         body += &used(175, 25);
         fs::write(&path, &body).unwrap();
-        assert_eq!(collect_from(&home.0, &mut index).history.month.tokens, 175);
+        assert_eq!(
+            collect_from(&home.0, &mut index, false)
+                .history
+                .month
+                .tokens,
+            175
+        );
     }
 
     /// Without `last_token_usage` the difference between two totals says it.
@@ -562,12 +573,18 @@ mod tests {
         fs::write(home.log("sessions/rollout-one.jsonl"), used(100, 100)).unwrap();
         fs::write(home.log("sessions/notes.jsonl"), used(9, 9)).unwrap();
         let mut index = Index::in_memory();
-        assert_eq!(collect_from(&home.0, &mut index).history.month.tokens, 100);
+        assert_eq!(
+            collect_from(&home.0, &mut index, false)
+                .history
+                .month
+                .tokens,
+            100
+        );
 
         let archived = home.log("archived_sessions/rollout-one.jsonl");
         fs::rename(home.0.join("sessions/rollout-one.jsonl"), archived).unwrap();
         fs::write(home.log("sessions/rollout-two.jsonl"), used(5, 5)).unwrap();
-        let usage = collect_from(&home.0, &mut index);
+        let usage = collect_from(&home.0, &mut index, false);
         assert_eq!(usage.history.month.tokens, 105);
         assert_eq!(usage.history.history_health.files_cached, 1);
         assert_eq!(usage.history.history_health.files_scanned, 1);

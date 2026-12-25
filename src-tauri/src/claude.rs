@@ -1,15 +1,14 @@
 //! What Claude Code's session logs say was used, across every account folder.
 
 use crate::alerts::Provider;
-use crate::history::{id_of, Index, Log, LogFile, Page, Tokens};
+use crate::history::{id_of, Folder, Index, Log, Page, Tokens};
 use crate::models::ClaudeUsage;
 use crate::util::{json_count, json_text, unix_time};
 use crate::{accounts, pricing, value};
 use memchr::memmem;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use walkdir::WalkDir;
 
 static INDEX: Mutex<Index<Sessions>> = Mutex::new(Index::new());
 
@@ -35,6 +34,11 @@ impl Log for Sessions {
     /// 3: the shared index of `history.rs`, with hour-long cache writes apart.
     const VERSION: u32 = 3;
     type State = ();
+
+    fn key(path: &Path) -> Option<String> {
+        let log = path.extension()? == "jsonl";
+        log.then(|| path.to_string_lossy().to_ascii_lowercase())
+    }
 
     fn read_line(line: &[u8], page: &mut Page<()>) {
         // Most of a log is what was said and what tools returned. Text that
@@ -152,38 +156,23 @@ struct Written {
     hour: u64,
 }
 
-/// Every log under the `projects` folder of each of `roots`, however deep:
+/// Logs are under the `projects` folder of each of `roots`, however deep:
 /// subagents write theirs in folders of their own.
-fn logs(roots: &[PathBuf]) -> Vec<LogFile> {
-    let mut files = Vec::new();
-    for (root, dir) in roots.iter().enumerate() {
-        for entry in WalkDir::new(dir.join("projects"))
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
-            {
-                let path = entry.into_path();
-                let key = path.to_string_lossy().to_ascii_lowercase();
-                files.extend(LogFile::stat(path, key, root));
-            }
-        }
-    }
-    files
+fn folders(roots: &[PathBuf]) -> Vec<Folder> {
+    let projects = roots.iter().map(|dir| dir.join("projects"));
+    projects.zip(0..).collect()
 }
 
-pub fn collect() -> ClaudeUsage {
-    collect_from(&accounts::account_dirs(), &mut index())
+/// `everything` looks at every log there is; see `Index::update`.
+pub fn collect(everything: bool) -> ClaudeUsage {
+    collect_from(&accounts::account_dirs(), &mut index(), everything)
 }
 
-fn collect_from(roots: &[PathBuf], index: &mut Index<Sessions>) -> ClaudeUsage {
+fn collect_from(roots: &[PathBuf], index: &mut Index<Sessions>, everything: bool) -> ClaudeUsage {
     let calendar = value::Calendar::now();
-    let stats = index.scan(logs(roots), calendar.start());
-    let ids: Vec<_> = roots.iter().map(|dir| accounts::id_of(dir)).collect();
-    let mut history = value::add_up(Provider::Claude, index.records(), &ids, &calendar);
+    let stats = index.update(&folders(roots), calendar.start(), everything);
+    let ids = roots.iter().map(|dir| accounts::id_of(dir)).collect();
+    let mut history = index.history(Provider::Claude, ids, calendar);
     history.history_health = index.health(&stats);
     ClaudeUsage {
         available: history.month.tokens > 0,
@@ -197,7 +186,6 @@ mod tests {
     use super::*;
     use crate::util::{copy_fixture_dated, days_ago_utc};
     use std::fs;
-    use std::path::Path;
 
     /// A stand-in for some account folders, gone when the test is.
     struct Home(PathBuf);
@@ -215,7 +203,7 @@ mod tests {
 
         fn collect(&self, accounts: &[&str]) -> ClaudeUsage {
             let roots: Vec<_> = accounts.iter().map(|name| self.0.join(name)).collect();
-            collect_from(&roots, &mut Index::in_memory())
+            collect_from(&roots, &mut Index::in_memory(), false)
         }
     }
 
