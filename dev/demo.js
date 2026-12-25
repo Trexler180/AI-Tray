@@ -622,6 +622,8 @@
       return latest;
     },
     get_cached_usage: () => latest,
+    // As opening the panel would, which is what sets it to fetching.
+    panel_ready: () => emit("refresh"),
     get_window_history: () => ({
       series: record,
       recording_since: record.length ? opened - 14 * DAY : null,

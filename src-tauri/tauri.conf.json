@@ -14,9 +14,10 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "AI Usage",
-        "width": 340,
-        "height": 640,
+        "width": 380,
+        "height": 760,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -28,6 +29,7 @@
       },
       {
         "label": "widget",
+        "create": false,
         "url": "widget.html",
         "title": "AI Usage widget",
         "width": 114,

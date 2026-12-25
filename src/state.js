@@ -121,6 +121,21 @@ export const state = {
   expandedHealth: new Set(),
 };
 
+// ---------- where the panel was ----------
+// Its window is dropped after being hidden for a while, page and all, and the
+// next one should carry on where that left off. Kept as it's hidden, along with
+// anything half typed. Questions waiting for an answer aren't: one that spends
+// something is better asked again.
+const PLACE = ["tab", "creditsOpen", "openMeter", "renaming", "addingFolder"];
+export const keepPlace = () =>
+  store("place", JSON.stringify(Object.fromEntries(PLACE.map((name) => [name, state[name]]))));
+export function returnToPlace() {
+  try {
+    const place = JSON.parse(stored("place")) || {};
+    for (const name of PLACE) if (name in place) state[name] = place[name];
+  } catch (_) {}
+}
+
 // The reaches the recent figures offer. Under a quarter of an hour most windows
 // read as 0%, the percentages providers report being too coarse to resolve it,
 // and past a few hours it stops being "recent".

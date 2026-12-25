@@ -30,6 +30,7 @@
     "allow-hide-panel",
     "allow-install-update",
     "allow-list-widget-monitors",
+    "allow-panel-ready",
     "allow-remove-claude-directory",
     "allow-reset-widget-position",
     "allow-set-account-hidden",

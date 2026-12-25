@@ -701,7 +701,7 @@ pub fn refresh_for_alerts(app: AppHandle) {
     });
 }
 
-fn send_notification(app: &AppHandle, title: &str, body: &str) {
+pub(crate) fn send_notification(app: &AppHandle, title: &str, body: &str) {
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         eprintln!("notification \"{title}\" failed: {e}");
     }

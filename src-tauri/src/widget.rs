@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{Manager, PhysicalPosition, PhysicalSize, Size};
 
@@ -137,6 +138,9 @@ pub struct WidgetState {
     /// for the same reason as the placement: `place` is the one that does the
     /// clamping, so it is the only thing that knows.
     edges: Mutex<Edges>,
+    /// Set while the window is being made or destroyed. It can be found by name
+    /// then, but not placed or shown.
+    changing: AtomicBool,
 }
 
 impl WidgetState {
@@ -145,6 +149,7 @@ impl WidgetState {
             settings: Mutex::new(load_settings()),
             placement: Mutex::new(Placement::Ok),
             edges: Mutex::new(Edges::default()),
+            changing: AtomicBool::new(false),
         }
     }
 
@@ -373,12 +378,25 @@ fn edges_at(x: i32, sx: i32, gap: f64) -> Edges {
     Edges { left, right }
 }
 
+/// The widget's window, while there is one to work with.
+fn widget_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if app.state::<WidgetState>().changing.load(Ordering::SeqCst) {
+        return None;
+    }
+    app.get_webview_window("widget")
+}
+
 /// Size the window to the reserved strip and park it just left of the
 /// notification area. Returns why it declined, when it did: the caller hides
 /// the window rather than leaving it somewhere wrong.
 pub fn position(app: &tauri::AppHandle) -> Placement {
-    let (result, edges) = place(app);
     let state = app.state::<WidgetState>();
+    // Not there, so there's nothing to say about where it fits. "No taskbar"
+    // would be a guess, and Settings would repeat it.
+    let Some(window) = widget_window(app) else {
+        return *state.placement();
+    };
+    let (result, edges) = place(app, &window);
     let placement_changed = {
         let mut last = state.placement();
         let changed = *last != result;
@@ -405,13 +423,10 @@ pub fn position(app: &tauri::AppHandle) -> Placement {
 
 /// The decision itself, and where the widget ended up against its limits. Split
 /// out so `position` is the only thing that records and announces either.
-fn place(app: &tauri::AppHandle) -> (Placement, Edges) {
+fn place(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> (Placement, Edges) {
     let nowhere = Edges::default();
-    let Some(window) = app.get_webview_window("widget") else {
-        return (Placement::NoTaskbar, nowhere);
-    };
     let preferred = app.state::<WidgetState>().get().monitor.clone();
-    let Some(monitor) = widget_monitor(&window, preferred.as_deref()) else {
+    let Some(monitor) = widget_monitor(window, preferred.as_deref()) else {
         return (Placement::NoTaskbar, nowhere);
     };
     let scale = monitor.scale_factor();
@@ -823,7 +838,7 @@ unsafe extern "system" fn scan_window(
 fn monitor_is_covered(app: &tauri::AppHandle) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
 
-    let Some(window) = app.get_webview_window("widget") else {
+    let Some(window) = widget_window(app) else {
         return false;
     };
     let preferred = app.state::<WidgetState>().get().monitor.clone();
@@ -848,21 +863,59 @@ fn monitor_is_covered(_app: &tauri::AppHandle) -> bool {
     false
 }
 
-/// Show or hide the widget, and keep the two in step with the stored setting.
+/// Bring the widget in line with its settings. Its window is made when it's
+/// switched on and destroyed when it's switched off, web view and all.
+///
+/// Neither is done at once. While one of them is going on this does nothing, and
+/// it's called again afterwards, so the last thing asked for is what is left.
 pub fn apply(app: &tauri::AppHandle) {
-    let enabled = app.state::<WidgetState>().get().enabled;
-    let Some(window) = app.get_webview_window("widget") else {
+    let state = app.state::<WidgetState>();
+    if state.changing.load(Ordering::SeqCst) {
+        return;
+    }
+    let enabled = state.get().enabled;
+    let Some(window) = widget_window(app) else {
+        if enabled {
+            make(app);
+        }
         return;
     };
-    // Hidden whenever there is nowhere sensible to put it, not just when it is
-    // switched off.
-    if enabled && position(app) == Placement::Ok {
+    if !enabled {
+        crate::set_shown(&window, false);
+        forget_window();
+        state.changing.store(true, Ordering::SeqCst);
+        if window.destroy().is_err() {
+            state.changing.store(false, Ordering::SeqCst);
+        }
+        return;
+    }
+    // Hidden whenever there is nowhere sensible to put it.
+    if position(app) == Placement::Ok {
         crate::set_shown(&window, true);
         apply_native_styles(&window);
         reassert_topmost(&window);
     } else {
         crate::set_shown(&window, false);
     }
+}
+
+fn make(app: &tauri::AppHandle) {
+    app.state::<WidgetState>().changing.store(true, Ordering::SeqCst);
+    crate::on_demand::make(app, "widget", None, |app, window| {
+        app.state::<WidgetState>().changing.store(false, Ordering::SeqCst);
+        if window.is_some() {
+            apply(app);
+        }
+    });
+}
+
+/// The window has been destroyed. The hook's callback holds its HWND in a
+/// static; clear it rather than leave it pointing at a handle Windows is free
+/// to hand to someone else.
+pub fn window_gone(app: &tauri::AppHandle) {
+    forget_window();
+    app.state::<WidgetState>().changing.store(false, Ordering::SeqCst);
+    apply(app);
 }
 
 /// Reposition and duck under fullscreen apps.
@@ -881,7 +934,7 @@ pub fn start_ticker(app: tauri::AppHandle) {
         if !enabled {
             continue;
         }
-        let Some(window) = app.get_webview_window("widget") else {
+        let Some(window) = widget_window(&app) else {
             continue;
         };
         // Checked before placement so a covered screen costs one scan, not a
@@ -923,14 +976,12 @@ pub fn list_widget_monitors(
     app: tauri::AppHandle,
     state: tauri::State<'_, WidgetState>,
 ) -> Vec<MonitorChoice> {
-    let Some(window) = app.get_webview_window("widget") else {
-        return Vec::new();
-    };
-    let Ok(monitors) = window.available_monitors() else {
+    // Asked of the app and not the widget, which may not have been made.
+    let Ok(monitors) = app.available_monitors() else {
         return Vec::new();
     };
     let chosen = state.get().monitor.clone();
-    let primary_name = window
+    let primary_name = app
         .primary_monitor()
         .ok()
         .flatten()

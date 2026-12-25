@@ -16,10 +16,23 @@ import {
   windowsScreen,
 } from "./screens.js";
 import { settingsScreen } from "./settings.js";
-import { claudeInPanel, codexInPanel, prefs, recentMinutes, setPref, state } from "./state.js";
+import {
+  claudeInPanel,
+  codexInPanel,
+  keepPlace,
+  prefs,
+  recentMinutes,
+  returnToPlace,
+  setPref,
+  state,
+} from "./state.js";
 
 const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+
+// What Rust sends is lost until it's being listened for, so the panel says it is
+// ready only once every one of these is in place.
+const listening = [];
+const listen = (name, handler) => listening.push(window.__TAURI__.event.listen(name, handler));
 
 const app = document.getElementById("app");
 const headEl = document.getElementById("head");
@@ -778,8 +791,8 @@ window.addEventListener("resize", () => {
 });
 
 // ---------- from Rust ----------
-// Sent each time the panel is shown. The window is hidden and shown and never
-// reloaded, so the way in has to be started again by hand.
+// Sent each time the panel is shown. That is mostly the same page being shown
+// again, so the way in has to be started by hand.
 listen("refresh", () => {
   app.classList.remove("opening");
   void app.offsetWidth;
@@ -849,21 +862,44 @@ setInterval(() => {
   else if (prefs.meterMotion || ticks % 6 === 0) render();
 }, TICK);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) ticks = 0;
+  if (document.hidden) keepPlace();
+  else ticks = 0;
 });
 
 // ---------- start ----------
+// Rust says so when this isn't the first window since the app started. The first
+// one starts afresh, and so clears away the place a run before it left.
+if (location.hash === "#again") returnToPlace();
+else keepPlace();
 // The translucent look only when Windows is really drawing acrylic behind it.
-invoke("glass_enabled")
+const glass = invoke("glass_enabled")
   .then((on) => document.documentElement.classList.toggle("glass", !!on))
   .catch(() => {});
 render();
 markTab();
-load("get_notification_settings", (v) => (state.notifications = v));
-load("get_account_visibility", (v) => (state.visibility = v));
-load("get_update_state", (v) => (state.updates = v));
-load("get_start_on_login", (v) => (state.startOnLogin = v));
-load("get_tray_settings", (v) => (state.trayIcon = v.icon || state.trayIcon));
 // How far back "recent" goes is in here, so it comes before the first question
 // about recent use.
-loadWidgetSettings().then(refresh);
+const reach = loadWidgetSettings();
+const loaded = [
+  glass,
+  reach.then(loadRecent),
+  load("get_notification_settings", (v) => (state.notifications = v)),
+  load("get_account_visibility", (v) => (state.visibility = v)),
+  load("get_update_state", (v) => (state.updates = v)),
+  load("get_start_on_login", (v) => (state.startOnLogin = v)),
+  load("get_tray_settings", (v) => (state.trayIcon = v.icon || state.trayIcon)),
+];
+
+// The window is made for a click and kept hidden until this says it's worth
+// seeing: the last known numbers drawn, at the size they need, and Rust's events
+// being heard. Fresh numbers are fetched when it is shown, as they always are.
+async function ready() {
+  const cached = invoke("get_cached_usage").catch(() => null);
+  await Promise.allSettled([...loaded, ...listening, drawsHistory() && loadHistory(false)]);
+  const snapshot = await cached;
+  if (isNewer(snapshot)) state.data = snapshot;
+  render();
+  await fitWindow();
+  invoke("panel_ready").catch(() => {});
+}
+ready();
