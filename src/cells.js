@@ -144,6 +144,13 @@ function bar(g, tone, { cls = "", text = "", wide = false, pace, recent = 0, fil
   return `<span class="cell ${tone} ${tier} ${cls}${wide ? " wide" : ""}" style="--f:${pc(level)}"><u></u>${band}${mark}${label}</span>`;
 }
 
+// A sliding bar redraws the widget on every frame, and most refreshes move one
+// by a point, about half a pixel here: a lot of work for something nobody can
+// see. So a bar slides only when its end has this many pixels to go.
+const SLIDE_MIN_PX = 2;
+
+export const worthSliding = (from, to, width) => (Math.abs(to - from) / 100) * width >= SLIDE_MIN_PX;
+
 // ---------- the whole strip ----------
 // `burns` is what each window spent lately, by the recorder's key; null while
 // the band is off.

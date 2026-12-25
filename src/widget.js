@@ -1,7 +1,7 @@
 // The taskbar widget's window: keeps the cells current, and turns presses into
 // clicks, moves and resizes. What a cell looks like is in cells.js.
 
-import { hoverText, widgetCells, widgetMarkup } from "./cells.js";
+import { hoverText, widgetCells, widgetMarkup, worthSliding } from "./cells.js";
 import { morph } from "./morph.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -76,6 +76,22 @@ const fillsUp = () => {
   }
 };
 
+/** Changes the cells, sliding only the bars that visibly move. What counts is how
+ *  far a bar is from where it is drawn right now, not from its last number, so a
+ *  slide already under way is left to finish. */
+function show(html) {
+  const before = [...content.querySelectorAll(".cell")].map((cell) => ({
+    cell,
+    level: parseFloat(getComputedStyle(cell).getPropertyValue("--f")),
+    width: cell.offsetWidth,
+  }));
+  morph(content, html);
+  // Nothing in this loop may measure the page: that would put the new levels on
+  // screen before the bars are told to slide to them.
+  for (const { cell, level, width } of before)
+    if (worthSliding(level, parseFloat(cell.style.getPropertyValue("--f")), width)) cell.classList.add("slides");
+}
+
 function render() {
   const px = labelPx();
   document.documentElement.style.setProperty("--label-px", `${px.toFixed(2)}px`);
@@ -88,7 +104,7 @@ function render() {
     return;
   }
   const fits = (text, cols) => textWidth(text, px) + NAME_PAD <= (rail() - CGAP * (cols - 1)) / cols;
-  morph(content, widgetMarkup(list, { opts, burns, fillsUp: up, fits }));
+  show(widgetMarkup(list, { opts, burns, fillsUp: up, fits }));
 }
 
 async function refresh() {
