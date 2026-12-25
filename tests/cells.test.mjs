@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hoverText, nameFor, widgetCells, widgetMarkup } from "../src/cells.js";
+import { hoverText, nameFor, widgetCells, widgetMarkup, worthSliding } from "../src/cells.js";
 import { clockTime, HOUR } from "../src/format.js";
 import { wellFormed } from "./dom.mjs";
 
@@ -162,6 +162,17 @@ test("the recent band needs its switch, a record that fits, and enough to see", 
   // Past the end of a bar that drains, where it needs another tone.
   const draining = draw(list, { opts: { show_recent: true }, burns: { "codex||session": { spent: 9, matched: true } }, fillsUp: false });
   assert.match(draining, /<s style="left:60%;width:9%" class="gone">/);
+});
+
+test("a bar slides only when its end moves far enough to see", () => {
+  // Two accounts to a row on a widget of the usual size, where a point is half a pixel.
+  assert.equal(worthSliding(40, 41, 47), false);
+  assert.equal(worthSliding(40, 50, 47), true);
+  // Dragged out wide, a point is four.
+  assert.equal(worthSliding(40, 41, 402), true);
+  // Down as well as up: a window starting over empties the bar, or fills it.
+  assert.equal(worthSliding(90, 0, 47), true);
+  assert.equal(worthSliding(40, 40, 402), false);
 });
 
 test("accounts go on the rows they were pinned to", () => {
