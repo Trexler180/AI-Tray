@@ -45,16 +45,32 @@ export function shareText(part, whole) {
   return part < whole && pct >= 99.5 ? ">99%" : `${Math.round(pct)}%`;
 }
 
+// ---------- writing dates ----------
+// What `toLocaleDateString` and `toLocaleTimeString` write, without the new
+// formatter they build on every call. That was most of what a render cost.
+//
+// A formatter is stuck with the time zone it was made in, and this app runs for
+// weeks: through clock changes, and on laptops that travel. So these are made
+// for UTC and handed the time on the wall here, which Date works out afresh.
+function dateWriter(options) {
+  let format;
+  return (when) => {
+    const date = new Date(when);
+    const wall = new Date(date.getTime() - date.getTimezoneOffset() * MINUTE);
+    // As they do, where a formatter would throw.
+    if (Number.isNaN(wall.getTime())) return "Invalid Date";
+    format ||= new Intl.DateTimeFormat([], { ...options, timeZone: "UTC" });
+    return format.format(wall);
+  };
+}
+
 // ---------- clock times ----------
 // Every time in the panel follows the machine's own 12- or 24-hour setting.
 const twelveHour = new Intl.DateTimeFormat([], { hour: "numeric" }).resolvedOptions().hour12;
 
 // `hour: "numeric"` rather than "2-digit" so it reads 4:42 pm, never 04:42 pm.
-export function clockTime(unix) {
-  return new Date(unix * 1000)
-    .toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-    .toLowerCase();
-}
+const writeClock = dateWriter({ hour: "numeric", minute: "2-digit" });
+export const clockTime = (unix) => writeClock(unix * 1000).toLowerCase();
 export const clockMs = (ms) => clockTime(ms / 1000);
 
 // Axis ticks have no room for minutes that are always :00 — "8am", or "08:00"
@@ -68,10 +84,10 @@ export function hourTick(ms, hour12 = twelveHour) {
 export const startOfDay = (ms) => new Date(ms).setHours(0, 0, 0, 0);
 export const sameDay = (a, b) => startOfDay(a) === startOfDay(b);
 
-export const weekday = (ms) => new Date(ms).toLocaleDateString([], { weekday: "short" });
+export const weekday = dateWriter({ weekday: "short" });
+export const monthName = dateWriter({ month: "short" });
 // "Dec 21", in whichever order the locale writes it.
-export const monthDay = (ms) =>
-  new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" });
+export const monthDay = dateWriter({ month: "short", day: "numeric" });
 
 // Calendar days from today to `ms`: 0 today, 1 tomorrow, -1 yesterday.
 const daysAway = (ms, now = Date.now()) =>
@@ -106,23 +122,13 @@ export function whenShort(unix, now = Date.now()) {
 }
 
 // Local calendar date like "Jul 18, 2026" from a unix-seconds timestamp.
-export function fmtDate(unix) {
-  if (typeof unix !== "number") return "";
-  return new Date(unix * 1000).toLocaleDateString([], {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-}
+const writeDate = dateWriter({ year: "numeric", month: "short", day: "numeric" });
+export const fmtDate = (unix) => (typeof unix === "number" ? writeDate(unix * 1000) : "");
 
 // "Mon, Dec 8" from the backend's YYYY-MM-DD. The time is spelled out because a
 // bare date parses as UTC, which is yesterday anywhere west of Greenwich.
-export const dayName = (date) =>
-  new Date(`${date}T00:00`).toLocaleDateString([], {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
+const writeDay = dateWriter({ weekday: "short", month: "short", day: "numeric" });
+export const dayName = (date) => writeDay(`${date}T00:00`);
 export const dayShort = (date) => monthDay(new Date(`${date}T00:00`).getTime());
 
 // ---------- lengths of time ----------

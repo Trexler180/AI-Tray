@@ -19,6 +19,7 @@ import {
   HOUR,
   hourTick,
   monthDay,
+  monthName,
   pctText,
   sameDay,
   startOfDay,
@@ -41,6 +42,9 @@ const SESSION_MAX = 12 * HOUR;
 // ---------- the record ----------
 // One window's recorded occurrences, oldest first, in ms and percent. The wire
 // has unix seconds.
+//
+// The samples are only read once something asks for them. A month of them is a
+// lot to go through on every render, and most windows are drawn without.
 export function recordedInstances(history, key) {
   const series = (history?.series || []).find((s) => s.key === key);
   const pct = (n) => clamp(Number(n) || 0, 0, 100);
@@ -49,7 +53,9 @@ export function recordedInstances(history, key) {
     end: i.end * 1000,
     last: (i.last_seen || i.end) * 1000,
     used: pct(i.used),
-    samples: (i.samples || []).map((s) => ({ at: s.at * 1000, used: pct(s.used) })),
+    get samples() {
+      return (i.samples || []).map((s) => ({ at: s.at * 1000, used: pct(s.used) }));
+    },
   }));
 }
 
@@ -96,7 +102,7 @@ function axisColumns(axis, wide) {
       center: (place(axis, t) + place(axis, next)) / 2,
       label: `${wide ? `${weekday(t)} ` : ""}${new Date(t).getDate()}`,
       now: sameDay(t, Date.now()),
-      month: new Date(t).toLocaleDateString([], { month: "short" }),
+      month: monthName(t),
     });
     t = next;
   }

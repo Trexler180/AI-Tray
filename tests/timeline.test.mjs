@@ -103,6 +103,38 @@ test("the record arrives in seconds and is read in milliseconds", () => {
   assert.deepEqual(recordedInstances(null, "codex||session"), []);
 });
 
+test("nobody reading the record can change it for the next", () => {
+  const history = {
+    series: [{ key: "k", instances: [{ start: 100, end: 200, used: 5, samples: [{ at: 110, used: 1 }, { at: 120, used: 2 }] }] }],
+  };
+  const before = structuredClone(history);
+  const first = recordedInstances(history, "k");
+  first[0].samples[0].used = 99;
+  first[0].samples.reverse();
+  first.length = 0;
+  assert.deepEqual(recordedInstances(history, "k")[0].samples, [{ at: 110000, used: 1 }, { at: 120000, used: 2 }]);
+  assert.deepEqual(history, before);
+  // And a reading added since is there the next time.
+  history.series[0].instances[0].samples.push({ at: 130, used: 3 });
+  assert.equal(recordedInstances(history, "k")[0].samples.length, 3);
+});
+
+test("samples are only gone through for a row that draws them", () => {
+  let read = 0;
+  const past = (key, start, end) => ({
+    key,
+    instances: [{ start: start / 1000, end: end / 1000, used: 50, get samples() { return read++, []; } }],
+  });
+  const history = {
+    series: [past("codex||session", today, today + 5 * HOUR), past("codex||weekly", today - 8 * DAY, today - DAY)],
+  };
+  draw({ windows: [session()], history });
+  draw({ windows: [weekly()], history, range: "week" });
+  assert.equal(read, 0);
+  draw({ windows: [weekly()], history });
+  assert.equal(read, 1);
+});
+
 const draw = (options) => {
   const html = timeline({ history: null, range: "day", now, ...options });
   wellFormed(html);
