@@ -273,6 +273,13 @@ the log indexes this cannot be rebuilt, which is why **Settings → Advanced →
 Where the numbers come from → Quota window history** reports how much exists
 before offering to clear it.
 
+For the same reason the saved record is never written over by a run that couldn't
+read it. If another program has the file open when the app starts, new readings
+wait in memory and join the earlier ones once it can be read. A file that is
+damaged is kept as it is, under the name
+`windows-history-cache.unreadable-….json`, and a new record is started beside it.
+Clearing the history removes both.
+
 ## Showing and hiding accounts
 
 **Settings → Accounts** lists every account — Codex, then each Claude config
