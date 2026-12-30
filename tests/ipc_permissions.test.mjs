@@ -82,6 +82,15 @@ for (const { capability, files } of WINDOWS) {
   });
 }
 
+test("the widget isn't made until it is switched on, and has its permissions then", () => {
+  const { windows } = JSON.parse(read("src-tauri/tauri.conf.json")).app;
+  const widget = windows.find(({ label }) => label === "widget");
+  const granted = JSON.parse(read("src-tauri/capabilities/widget.json")).windows;
+  assert.equal(widget.create, false, "it would cost its memory from the start");
+  assert.equal(widget.visible, false, "it would be seen before it has its place");
+  assert.deepEqual(granted, [widget.label]);
+});
+
 test("the widget can't reach anything that spends, installs or reconfigures", () => {
   const granted = grantedAppPermissions("widget");
   for (const command of [

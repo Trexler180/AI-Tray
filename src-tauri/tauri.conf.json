@@ -28,6 +28,7 @@
       },
       {
         "label": "widget",
+        "create": false,
         "url": "widget.html",
         "title": "AI Usage widget",
         "width": 114,

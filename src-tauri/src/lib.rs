@@ -9,6 +9,7 @@ mod history_cache;
 mod http;
 mod live;
 mod models;
+mod on_demand;
 mod pricing;
 mod resets;
 mod startup;
@@ -918,20 +919,8 @@ pub fn run() {
                 });
             }
 
-            // The taskbar widget: shown only if the user switched it on, and
-            // kept on the strip by its own ticker.
-            if let Some(window) = app.get_webview_window("widget") {
-                window.on_window_event(move |event| {
-                    // The hook's callback holds the HWND in a static; clear it
-                    // rather than leave it pointing at a handle Windows is free
-                    // to hand to someone else. Position is not tracked here —
-                    // the widget drives its own moves, so nothing else can put
-                    // it somewhere it doesn't belong.
-                    if let WindowEvent::Destroyed = event {
-                        widget::forget_window();
-                    }
-                });
-            }
+            // The taskbar widget: made and shown only if the user switched it
+            // on, and kept on the strip by its own ticker.
             widget::apply(app.handle());
             // Installed on the main thread: the hook is out-of-context, so its
             // callback arrives through this thread's message queue.
@@ -946,6 +935,13 @@ pub fn run() {
             // Keep running in the tray when the window is closed, but let an
             // explicit Quit (which sets this flag) actually exit.
             match event {
+                // Heard here and not from the window itself, because only by now
+                // is its name free for the next one.
+                tauri::RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. }
+                    if label == "widget" && !app.state::<Quitting>().0.load(Ordering::Relaxed) =>
+                {
+                    widget::window_gone(app);
+                }
                 tauri::RunEvent::ExitRequested { api, .. } => {
                     if !app.state::<Quitting>().0.load(Ordering::Relaxed) {
                         api.prevent_exit();
