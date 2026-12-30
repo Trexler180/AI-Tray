@@ -1,3 +1,4 @@
+use crate::heard::HEARD;
 use crate::models::{ClaudeAccountUsage, CodexResets, Gauge, QuotaWindow, ResetCredit, Usage};
 use chrono::Utc;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
@@ -286,7 +287,6 @@ pub struct AlertState {
     settings: Mutex<NotificationSettings>,
     runtime: Mutex<AlertRuntime>,
     watcher: Mutex<Option<RecommendedWatcher>>,
-    watched: Mutex<HashSet<PathBuf>>,
     generation: AtomicU64,
     refresh_inflight: AtomicBool,
     last_refresh: Mutex<i64>,
@@ -302,7 +302,6 @@ impl AlertState {
             settings: Mutex::new(load_settings()),
             runtime: Mutex::new(AlertRuntime::default()),
             watcher: Mutex::new(None),
-            watched: Mutex::new(HashSet::new()),
             generation: AtomicU64::new(0),
             refresh_inflight: AtomicBool::new(false),
             last_refresh: Mutex::new(0),
@@ -570,9 +569,13 @@ impl AlertState {
         let Some(watcher) = watcher_guard.as_mut() else {
             return;
         };
-        let mut watched = self.watched.lock().unwrap();
         for path in usage_watch_paths() {
-            if watched.contains(&path) || !path.exists() {
+            if !path.exists() {
+                // Its watch went with it, even if it comes back.
+                HEARD.forget(&path);
+                continue;
+            }
+            if HEARD.is_watched(&path) {
                 continue;
             }
             let mode = if path.is_dir() {
@@ -580,8 +583,14 @@ impl AlertState {
             } else {
                 RecursiveMode::NonRecursive
             };
-            if watcher.watch(&path, mode).is_ok() {
-                watched.insert(path);
+            // Said beforehand, so that a watch that fails at once is not taken
+            // for a good one afterwards.
+            HEARD.watching(&path);
+            if watcher.watch(&path, mode).is_err() {
+                HEARD.forget(&path);
+            } else if path.is_dir() {
+                // Nothing was said of what got here before the watcher.
+                HEARD.look_at(path);
             }
         }
     }
@@ -591,6 +600,9 @@ pub fn start_usage_watcher(app: &AppHandle) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let watcher = RecommendedWatcher::new(
         move |result| {
+            // Noted here, and not where they are received: those that arrive
+            // during a pause are thrown away there.
+            HEARD.note(&result);
             let _ = tx.send(result);
         },
         Config::default(),
@@ -689,7 +701,7 @@ pub fn refresh_for_alerts(app: AppHandle) {
     };
 
     tauri::async_runtime::spawn(async move {
-        let result = tauri::async_runtime::spawn_blocking(crate::collect_usage_sync).await;
+        let result = tauri::async_runtime::spawn_blocking(|| crate::collect_usage_sync(false)).await;
         let state = app.state::<AlertState>();
         state.refresh_inflight.store(false, Ordering::SeqCst);
         let Ok(usage) = result else { return };
@@ -1133,7 +1145,6 @@ mod tests {
             }),
             runtime: Mutex::new(AlertRuntime::default()),
             watcher: Mutex::new(None),
-            watched: Mutex::new(HashSet::new()),
             generation: AtomicU64::new(0),
             refresh_inflight: AtomicBool::new(false),
             last_refresh: Mutex::new(0),
