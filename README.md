@@ -410,6 +410,8 @@ stays as the reference for the geometry.
   alerts, which are off by default and easy to miss.
 - The panel refreshes when opened and every 60 seconds while visible. Closing it
   hides its page as well, so a closed panel draws nothing and refreshes nothing.
+- The widget is a web view of its own, with a process of its own, so it only
+  exists while it's switched on.
 - A lightweight background refresh runs every five minutes even while the
   panel is hidden — every two while the taskbar widget is on — so the widget,
   the Windows timeline and notifications all see usage from other devices.
