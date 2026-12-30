@@ -231,14 +231,18 @@ untouched for 31 days are skipped, and events older than 30 days are dropped, so
 the index doesn't grow with every session ever recorded.
 
 Finding out which files changed means opening each of them, because Windows
-doesn't keep a folder's listing current while a log is held open. So most
-refreshes ask only after the logs written to in the last day and those the file
-watcher named, and add everything up again only if one of them changed. Every
-log is looked at on the first refresh, when an account folder is added or
-removed, when a log has gone missing, when you press refresh yourself, and
-otherwise once four and a half minutes have passed. That last one bounds how
-long a change that nothing pointed to can go unnoticed: about five minutes while
-refreshes come every half minute, and at most six between background polls.
+doesn't keep a folder's listing current while a log is held open. Codex does hold
+its logs open, so every refresh asks after all of those. Claude Code closes its
+log after each line, which the file watcher hears of. So for Claude most
+refreshes ask only after the logs written to in the last day and those the
+watcher named. Either way, everything is added up again only if one of the logs
+changed.
+
+Every Claude log is looked at on the first refresh, when you press refresh
+yourself, when an account folder is added or removed, when a log has gone
+missing, and whenever the watcher can't be relied on: it lost track, it failed,
+or the folder is on a network drive. It also happens once four and a half
+minutes have passed, in case the watcher missed something without noticing.
 
 A copy is saved in the Windows configuration directory, so that a restart
 doesn't read everything again:

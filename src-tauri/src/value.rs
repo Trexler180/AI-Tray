@@ -346,9 +346,14 @@ mod tests {
         const VERSION: u32 = 1;
         type State = ();
 
-        fn key(path: &Path) -> Option<String> {
-            let log = path.extension()? == "log";
-            log.then(|| path.to_string_lossy().into_owned())
+        const HELD_OPEN: bool = false;
+
+        fn is_log(path: &Path) -> bool {
+            path.extension().is_some_and(|extension| extension == "log")
+        }
+
+        fn key(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
         }
 
         fn read_line(line: &[u8], page: &mut Page<()>) {

@@ -134,11 +134,17 @@ impl Log for Rollouts {
     const VERSION: u32 = 4;
     type State = Session;
 
-    fn key(path: &Path) -> Option<String> {
-        let name = path.file_name()?.to_str()?;
-        // Known by its name alone, which it keeps when it is archived.
-        let log = name.starts_with("rollout-") && name.ends_with(".jsonl");
-        log.then(|| name.to_string())
+    const HELD_OPEN: bool = true;
+
+    fn is_log(path: &Path) -> bool {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+    }
+
+    /// Known by its name alone, which it keeps when it is archived.
+    fn key(path: &Path) -> String {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 
     fn read_line(line: &[u8], page: &mut Page<Session>) {

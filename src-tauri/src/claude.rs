@@ -35,9 +35,16 @@ impl Log for Sessions {
     const VERSION: u32 = 3;
     type State = ();
 
-    fn key(path: &Path) -> Option<String> {
-        let log = path.extension()? == "jsonl";
-        log.then(|| path.to_string_lossy().to_ascii_lowercase())
+    /// Claude Code opens its log for each line it adds and closes it again.
+    const HELD_OPEN: bool = false;
+
+    fn is_log(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|extension| extension == "jsonl")
+    }
+
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().to_ascii_lowercase()
     }
 
     fn read_line(line: &[u8], page: &mut Page<()>) {

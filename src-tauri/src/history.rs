@@ -7,27 +7,27 @@
 //! which files there are and what a line means; `value.rs` adds it all up.
 //!
 //! Finding out *what* was added is the dear part: it takes opening every log
-//! there is, and a year of them is tens of thousands. So most passes are quick
-//! ones, which ask only after the logs written to in the last day and those the
-//! file watcher named. The watcher can miss things, and says nothing of a log
-//! that is written to without being closed, so every few minutes a full pass
-//! asks after them all. See `Index::update`.
+//! there is, and a year of them is tens of thousands. So where a kind of log
+//! allows it, most passes are quick ones, which ask only after the logs written
+//! to in the last day and those the file watcher named. If the watcher may have
+//! missed something, and every few minutes regardless, a full pass asks after
+//! them all. See `Index::update` and `heard.rs`.
 //!
 //! The index is saved as well, so that a restart doesn't read everything again.
 //! That is all the saved copy is for: an old one only costs reading what was
 //! logged since, so it is written now and then rather than after every message.
 
 use crate::alerts::Provider;
+use crate::heard::{Heard, HEARD};
 use crate::history_cache;
 use crate::models::{DataHealth, DataSource, History};
 use crate::value::{self, Calendar};
-use notify::event::{EventKind, ModifyKind};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -38,14 +38,11 @@ const MAX_FILE_AGE: Duration = Duration::from_secs(31 * 86_400);
 /// not the watcher mentions it.
 const ACTIVE_FOR: Duration = Duration::from_secs(86_400);
 /// How long quick passes will do before a full one is due. Together with the
-/// half minute or so between passes, this is the longest that a change nothing
-/// pointed to can go unnoticed: an old session taken up again by a CLI that
-/// keeps its log open, or a new one the watcher missed. Short of the background
-/// poll's five minutes, so with nothing going on each poll is a full pass.
+/// half minute or so between passes, this is the longest that a change can go
+/// unnoticed that the watcher should have named and didn't, without a word about
+/// having lost anything. Short of the background poll's five minutes, so with
+/// nothing going on each poll is a full pass.
 const FULL_EVERY: Duration = Duration::from_secs(270);
-/// More paths than this waiting to be looked at, and they are let go: the next
-/// full pass finds whatever they were.
-const MAX_HEARD: usize = 4096;
 /// How long a changed index can go unsaved...
 const SAVE_EVERY: Duration = Duration::from_secs(15 * 60);
 /// ...unless this much was read since, which would be a nuisance to repeat.
@@ -158,57 +155,21 @@ pub trait Log {
     /// certain: it may not be JSON, or not of a kind that says anything.
     fn read_line(line: &[u8], page: &mut Page<Self::State>);
 
-    /// What the index knows the file at `path` by, if it is this kind of log.
-    fn key(path: &Path) -> Option<String>;
+    /// Whether whoever writes the log keeps it open all the while. The watcher
+    /// says nothing of what is added then, however long it takes, so every log
+    /// of the kind is asked after on every pass.
+    const HELD_OPEN: bool;
+
+    fn is_log(path: &Path) -> bool;
+
+    /// What the index knows the log at `path` by. Unless the kind is held open,
+    /// that is the path in some form, so that the logs in a folder are those
+    /// whose key begins with the folder's.
+    fn key(path: &Path) -> String;
 }
 
 /// A folder that logs are kept in, however deep, and the number of its root.
 pub type Folder = (PathBuf, usize);
-
-/// Paths the file watcher named that no pass has looked at yet.
-static HEARD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-
-fn heard() -> MutexGuard<'static, BTreeSet<PathBuf>> {
-    HEARD.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// Have the next pass look at `path`, and at everything in it if it's a folder.
-pub fn look_at(path: PathBuf) {
-    let mut heard = heard();
-    if heard.len() >= MAX_HEARD {
-        heard.clear();
-    }
-    heard.insert(path);
-}
-
-/// Pick out what matters from something the file watcher saw. That is anything
-/// about a log, and whatever is new by its name: a folder moved into place is
-/// one event, with nothing said of the logs in it.
-pub fn note_event(event: &notify::Event) {
-    let new = matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
-    );
-    for path in &event.paths {
-        if new
-            || path
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
-        {
-            look_at(path.clone());
-        }
-    }
-}
-
-/// Take what was heard about `folders`, leaving the rest to whom it concerns.
-fn take_heard(folders: &[Folder]) -> BTreeSet<PathBuf> {
-    let mut heard = heard();
-    let (ours, rest): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut *heard)
-        .into_iter()
-        .partition(|path| folders.iter().any(|(folder, _)| path.starts_with(folder)));
-    *heard = rest;
-    ours
-}
 
 /// A log by where it is, not looked at yet.
 #[derive(Clone)]
@@ -218,15 +179,19 @@ struct Place {
     root: usize,
 }
 
+impl Place {
+    fn of<L: Log>(path: PathBuf, root: usize) -> Self {
+        let key = L::key(&path);
+        Self { path, key, root }
+    }
+}
+
 /// Every log that `walk` comes across.
 fn places<L: Log>(walk: WalkDir, root: usize) -> impl Iterator<Item = Place> {
     walk.into_iter()
         .filter_map(Result::ok)
-        .filter_map(move |entry| {
-            let key = L::key(entry.path())?;
-            let path = entry.into_path();
-            Some(Place { path, key, root })
-        })
+        .filter(|entry| L::is_log(entry.path()))
+        .map(move |entry| Place::of::<L>(entry.into_path(), root))
 }
 
 /// What reading a file fills in.
@@ -415,6 +380,9 @@ pub struct Index<L: Log> {
     active: Vec<Place>,
     /// Nothing in `records` is from before this.
     since: i64,
+    heard: &'static Heard,
+    /// How often the watcher had lost something as of the last pass.
+    lost: u64,
     /// What `records` came to when last added up, until one of them changes.
     summed: Option<Summed>,
 }
@@ -439,6 +407,8 @@ impl<L: Log> Index<L> {
             full_at: None,
             active: Vec::new(),
             since: i64::MIN,
+            heard: &HEARD,
+            lost: 0,
             summed: None,
         }
     }
@@ -448,6 +418,8 @@ impl<L: Log> Index<L> {
         Self {
             loaded: true,
             kept: false,
+            // Its own, so that tests don't hear of each other's logs.
+            heard: Box::leak(Box::new(Heard::new())),
             ..Self::new()
         }
     }
@@ -481,21 +453,22 @@ impl<L: Log> Index<L> {
     /// Bring the index in line with the logs in `folders`, and drop what
     /// happened before `since`.
     ///
-    /// This is a quick pass unless `everything` is asked for, the folders are
-    /// not the ones looked in before, a log went missing, or the last full pass
-    /// was a while ago.
+    /// This is a quick pass unless the kind of log rules that out, `everything`
+    /// is asked for, the folders are not the ones looked in before, the watcher
+    /// may have missed something, a log went missing, or the last full pass was
+    /// a while ago.
     pub fn update(&mut self, folders: &[Folder], since: i64, everything: bool) -> Stats {
         self.load();
         // Taken before looking, so that whatever changes meanwhile is heard of
         // again and looked at next time.
-        let changed = take_heard(folders);
-        let quick = !everything
+        let watched = folders.iter().map(|(folder, _)| folder.as_path());
+        let changed = self.heard.take(watched, &mut self.lost);
+        let quick = !L::HELD_OPEN
+            && !everything
             && self.folders == folders
             && self.full_at.is_some_and(|at| at.elapsed() < FULL_EVERY);
-        if quick {
-            if let Some(files) = self.lately(changed) {
-                return self.read(files, since);
-            }
+        if let Some(files) = changed.filter(|_| quick).and_then(|it| self.lately(it)) {
+            return self.read(files, since);
         }
         self.folders = folders.to_vec();
         self.full_at = Some(Instant::now());
@@ -518,21 +491,30 @@ impl<L: Log> Index<L> {
             .collect();
         for path in changed {
             for (folder, root) in &self.folders {
-                if !path.starts_with(folder) {
+                let Ok(rest) = path.strip_prefix(folder) else {
+                    continue;
+                };
+                // Put together the way walking there does it, whichever slashes
+                // the watcher uses, for the key has to come out the same.
+                let mut path = folder.clone();
+                path.extend(rest);
+                if L::is_log(&path) {
+                    // Not walked to, since one that has gone has to count.
+                    let place = Place::of::<L>(path, *root);
+                    wanted.insert(place.key.clone(), place);
                     continue;
                 }
-                match L::key(&path) {
-                    // Not walked to, since one that has gone has to count.
-                    Some(key) => {
-                        let (path, root) = (path.clone(), *root);
-                        wanted.insert(key.clone(), Place { path, key, root });
-                    }
-                    None => {
-                        // A full pass follows no links but the folder itself.
-                        let walk = WalkDir::new(&path).follow_root_links(path == *folder);
-                        let found = places::<L>(walk, *root);
-                        wanted.extend(found.map(|place| (place.key.clone(), place)));
-                    }
+                // A full pass follows no links but the folder itself.
+                let walk = WalkDir::new(&path).follow_root_links(path == *folder);
+                let found = places::<L>(walk, *root);
+                wanted.extend(found.map(|place| (place.key.clone(), place)));
+                let inside = format!("{}{MAIN_SEPARATOR}", L::key(&path));
+                let mut known = self
+                    .records
+                    .range(inside.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&inside));
+                if known.any(|(key, _)| !wanted.contains_key(key)) {
+                    return None;
                 }
             }
         }
@@ -618,15 +600,19 @@ impl<L: Log> Index<L> {
         }
         stats.unchanged = (self.records.len() as u64).saturating_sub(behind);
 
-        let asked = jobs.len() as u64;
+        let mut unread: HashSet<_> = jobs.iter().map(|job| job.file.path.clone()).collect();
         for job in read_all::<L>(jobs) {
             stats.read += 1;
             self.unsaved += job.bytes;
+            unread.remove(&job.file.path);
             self.merge(job);
         }
         // Whatever couldn't be read keeps its record, and is tried again next
         // time because its size and time still don't match.
-        stats.failed = asked - stats.read;
+        stats.failed = unread.len() as u64;
+        for path in unread {
+            self.heard.look_at(path);
+        }
 
         let waited = self.saved_at.is_none_or(|at| at.elapsed() >= SAVE_EVERY);
         if waited || self.unsaved >= SAVE_AFTER {
@@ -713,6 +699,7 @@ impl<L: Log> Index<L> {
         *self = Self {
             loaded: true,
             kept: self.kept,
+            heard: self.heard,
             ..Self::new()
         };
         if self.kept {
@@ -768,7 +755,8 @@ fn read_all<L: Log>(mut jobs: Vec<Job<L::State>>) -> Vec<Job<L::State>> {
 mod tests {
     use super::*;
     use chrono::{NaiveDate, TimeZone, Utc};
-    use notify::Watcher;
+    use notify::event::{EventKind, Flag};
+    use notify::{Event as Change, RecursiveMode, Watcher};
     use std::io::Write;
 
     /// A log of `ts id input` lines, remembering how many it has read.
@@ -779,9 +767,15 @@ mod tests {
         const VERSION: u32 = 1;
         type State = u32;
 
-        fn key(path: &Path) -> Option<String> {
-            let log = path.extension()? == "jsonl";
-            log.then(|| path.file_name().unwrap().to_string_lossy().into_owned())
+        const HELD_OPEN: bool = false;
+
+        fn is_log(path: &Path) -> bool {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        }
+
+        fn key(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
         }
 
         fn read_line(line: &[u8], page: &mut Page<u32>) {
@@ -854,11 +848,13 @@ mod tests {
         }
 
         /// Tell of a change to `name`, as the watcher would.
-        fn tell(&self, name: &str) {
-            look_at(self.path(name));
+        fn tell(&self, index: &Index<Plain>, name: &str) {
+            index.heard.look_at(self.path(name));
         }
 
+        /// A pass with the watcher in good health.
         fn update(&self, index: &mut Index<Plain>) -> Stats {
+            index.heard.trust(&self.0, true);
             index.update(&[(self.0.clone(), 0)], 0, false)
         }
 
@@ -1044,6 +1040,7 @@ mod tests {
         assert_eq!(index.lately(BTreeSet::new()).unwrap().len(), 1);
         let heard = BTreeSet::from([logs.path("old3.jsonl"), logs.path("old100.jsonl")]);
         assert_eq!(index.lately(heard).unwrap().len(), 2, "one is too old");
+        index.heard.trust(&logs.0, true);
 
         let stats = logs.update(&mut index);
         assert_eq!((stats.read, stats.unchanged, stats.failed), (0, 21, 0));
@@ -1079,7 +1076,7 @@ mod tests {
         let mut index = Index::<Plain>::in_memory();
         logs.update(&mut index);
         let mut check = |told: &[&str], what: &str| {
-            told.iter().for_each(|name| logs.tell(name));
+            told.iter().for_each(|name| logs.tell(&index, name));
             logs.update(&mut index);
             assert!(index.full_at.is_none_or(|at| at.elapsed() < FULL_EVERY));
             assert_eq!(inputs(&index), logs.afresh(), "{what}");
@@ -1103,6 +1100,10 @@ mod tests {
         elsewhere.age("in/deep/g.jsonl", 3);
         fs::rename(elsewhere.path("in"), logs.path("moved")).unwrap();
         check(&["moved"], "a folder was moved here with a log in it");
+        fs::rename(logs.path("moved"), logs.path("again")).unwrap();
+        check(&["moved", "again"], "a folder has another name");
+        fs::rename(logs.path("again"), elsewhere.path("in")).unwrap();
+        check(&["again"], "a folder was moved away");
     }
 
     /// Whatever the watcher misses has to turn up all the same, in time.
@@ -1159,7 +1160,7 @@ mod tests {
         let mut index = Index::<Plain>::in_memory();
         logs.update(&mut index);
         let mut open = File::create(logs.path("a.jsonl")).unwrap();
-        logs.tell("a.jsonl");
+        logs.tell(&index, "a.jsonl");
         for i in 1..4 {
             writeln!(open, "100 0 {i}").unwrap();
             logs.update(&mut index);
@@ -1177,10 +1178,11 @@ mod tests {
         one.update(&mut index);
         assert_eq!(inputs(&index), [1]);
 
+        index.heard.trust(&two.0, true);
         index.update(&[(two.0.clone(), 0), (one.0.clone(), 1)], 0, false);
-        assert_eq!(inputs(&index), [1, 2]);
-        let roots: Vec<_> = index.records().map(|record| record.root).collect();
-        assert_eq!(roots, [1, 0], "and the numbers of the others move up");
+        let roots = index.records().map(|r| (r.events[0].tokens.input, r.root));
+        let roots: BTreeMap<_, _> = roots.collect();
+        assert_eq!(roots, BTreeMap::from([(1, 1), (2, 0)]), "all move up");
         one.update(&mut index);
         assert_eq!(inputs(&index), [1]);
     }
@@ -1217,6 +1219,7 @@ mod tests {
         logs.write("a.jsonl", &format!("{first} 0 1\n{late} 0 2\n"));
         let folders = [(logs.0.clone(), 0)];
         let mut index = Index::<Plain>::in_memory();
+        index.heard.trust(&logs.0, true);
         let mut totals = |today: u32| {
             let calendar = Calendar::ending(day(today), start);
             index.update(&folders, calendar.start(), false);
@@ -1246,33 +1249,477 @@ mod tests {
         assert!(index.summed.is_none(), "a log went");
     }
 
-    /// The real watcher, as far as the next pass.
+    /// Give the watcher's thread time to say what the tests wait for.
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The real watcher, as far as the next pass. The folder is written the way
+    /// someone might type it, which the paths it names then take after.
     #[test]
     fn what_the_watcher_sees_reaches_the_next_pass() {
+        let logs = Folder::new();
+        let typed = Folder(PathBuf::from(logs.0.to_string_lossy().replace('\\', "/")));
+        logs.write("a.jsonl", "100 0 1\n");
+        logs.age("a.jsonl", 5);
+        let mut index = Index::<Plain>::in_memory();
+        typed.update(&mut index);
+        let heard = index.heard;
+        let mut watcher = notify::recommended_watcher(|event| heard.note(&event)).unwrap();
+        watcher.watch(&typed.0, RecursiveMode::Recursive).unwrap();
+        let full_at = index.full_at;
+
+        logs.append("a.jsonl", "100 0 2\n");
+        fs::create_dir(logs.path("in")).unwrap();
+        logs.write("in/b.jsonl", "100 0 3\n");
+        eventually("both are heard of", || {
+            typed.update(&mut index);
+            inputs(&index) == [1, 2, 3]
+        });
+        assert_eq!(index.full_at, full_at, "by quick passes");
+        assert_eq!(index.records.len(), 2, "each known once");
+    }
+
+    /// Too much at once for the buffer Windows keeps changes in, so that it
+    /// throws them away.
+    #[cfg(windows)]
+    #[test]
+    fn changes_the_watcher_lost_are_found_by_the_next_pass() {
+        let logs = Folder::new();
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        let heard = index.heard;
+        let (busy, wait) = std::sync::mpsc::channel::<()>();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            // Busy until there is no sender left.
+            let _ = wait.recv();
+            heard.note(&event);
+        })
+        .unwrap();
+        watcher.watch(&logs.0, RecursiveMode::Recursive).unwrap();
+        for i in 0..600 {
+            logs.write(&format!("{i:0100}.jsonl"), "100 0 1\n");
+        }
+        drop(busy);
+        eventually("it says that it lost some", || {
+            let folder = [logs.0.as_path()].into_iter();
+            heard.take(folder, &mut 0).is_none()
+        });
+        logs.update(&mut index);
+        assert_eq!(inputs(&index).len(), 600);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_watched_folder_that_was_deleted_needs_a_new_watch() {
+        let logs = Folder::new();
+        let mut index = Index::<Plain>::in_memory();
+        logs.update(&mut index);
+        let heard = index.heard;
+        let mut watcher = notify::recommended_watcher(|event| heard.note(&event)).unwrap();
+        watcher.watch(&logs.0, RecursiveMode::Recursive).unwrap();
+        fs::remove_dir_all(&logs.0).unwrap();
+        eventually("it says so", || !heard.is_watched(&logs.0));
+
+        fs::create_dir_all(&logs.0).unwrap();
+        logs.write("a.jsonl", "100 0 1\n");
+        let folders = [(logs.0.clone(), 0)];
+        index.update(&folders, 0, false);
+        assert_eq!(inputs(&index), [1]);
+        logs.write("b.jsonl", "100 0 2\n");
+        index.update(&folders, 0, false);
+        assert_eq!(inputs(&index), [1, 2], "until then each pass is a full one");
+
+        watcher.watch(&logs.0, RecursiveMode::Recursive).unwrap();
+        logs.update(&mut index);
+        logs.write("c.jsonl", "100 0 3\n");
+        eventually("the new watch works", || {
+            logs.update(&mut index);
+            inputs(&index) == [1, 2, 3]
+        });
+    }
+
+    /// Being scanned for viruses, say. It is an old log, so nothing else would
+    /// have a quick pass look at it again.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_that_was_locked_is_tried_again_on_the_next_pass() {
+        use std::os::windows::fs::OpenOptionsExt;
         let logs = Folder::new();
         logs.write("a.jsonl", "100 0 1\n");
         logs.age("a.jsonl", 5);
         let mut index = Index::<Plain>::in_memory();
         logs.update(&mut index);
-        let mut watcher = notify::recommended_watcher(|event: notify::Result<notify::Event>| {
-            note_event(&event.unwrap());
-        })
-        .unwrap();
-        watcher
-            .watch(&logs.0, notify::RecursiveMode::Recursive)
-            .unwrap();
-
         logs.append("a.jsonl", "100 0 2\n");
-        fs::create_dir(logs.path("in")).unwrap();
-        logs.write("in/b.jsonl", "100 0 3\n");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while inputs(&index) != [1, 2, 3] && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-            logs.update(&mut index);
+        logs.age("a.jsonl", 4);
+        logs.tell(&index, "a.jsonl");
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(logs.path("a.jsonl"))
+            .unwrap();
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [1]);
+        drop(lock);
+        logs.update(&mut index);
+        assert_eq!(inputs(&index), [1, 2]);
+    }
+
+    /// As `Plain`, but like Codex: open all the while, known by name, and put
+    /// in another folder when done with.
+    struct Held;
+
+    impl Log for Held {
+        const NAME: &'static str = "held";
+        const VERSION: u32 = 1;
+        type State = u32;
+        const HELD_OPEN: bool = true;
+
+        fn is_log(path: &Path) -> bool {
+            Plain::is_log(path)
         }
-        assert_eq!(inputs(&index), [1, 2, 3]);
-        let full_at = index.full_at.expect("no log went missing");
-        assert!(full_at.elapsed() < FULL_EVERY, "found by a quick pass");
+
+        fn key(path: &Path) -> String {
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        }
+
+        fn read_line(line: &[u8], page: &mut Page<u32>) {
+            Plain::read_line(line, page);
+        }
+    }
+
+    /// Nobody says a word, and no time passes.
+    #[test]
+    fn a_kind_that_is_held_open_is_asked_after_on_every_pass() {
+        let logs = Folder::new();
+        logs.write("a.jsonl", "100 0 1\n");
+        logs.age("a.jsonl", 40);
+        let folders = [(logs.0.clone(), 0)];
+        let mut index = Index::<Held>::in_memory();
+        index.heard.trust(&logs.0, true);
+        index.update(&folders, 0, false);
+        assert_eq!(index.records.len(), 0);
+        let mut open = File::options()
+            .append(true)
+            .open(logs.path("a.jsonl"))
+            .unwrap();
+        for i in 2..5 {
+            writeln!(open, "100 0 {i}").unwrap();
+            assert_eq!(index.update(&folders, 0, false).read, 1);
+        }
+    }
+
+    /// Numbers that are the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut n = self.0;
+            n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (n ^ (n >> 31)) % sides
+        }
+    }
+
+    /// Some account folders that all sorts of things happen to.
+    struct World {
+        dice: Dice,
+        home: Folder,
+        /// The folders logs are looked for in, in order.
+        accounts: Vec<PathBuf>,
+        logs: Vec<PathBuf>,
+        /// Counts up, for names never used before and times all different.
+        n: u64,
+        /// Logs rewritten without a word to the index. Growing next, they would
+        /// look as if that was all that happened to them: true of any two passes
+        /// with both in between, so not what is in question here.
+        settled: HashSet<PathBuf>,
+        today: i64,
+    }
+
+    impl World {
+        fn new(seed: u64) -> Self {
+            let mut world = Self {
+                dice: Dice(seed),
+                home: Folder::new(),
+                accounts: Vec::new(),
+                logs: Vec::new(),
+                n: 0,
+                settled: HashSet::new(),
+                today: 40,
+            };
+            world.open_account();
+            for _ in 0..12 {
+                world.start_log();
+            }
+            world
+        }
+
+        fn next(&mut self) -> u64 {
+            self.n += 1;
+            self.n
+        }
+
+        fn open_account(&mut self) -> PathBuf {
+            let number = self.next();
+            let account = self.home.path(&format!("account{number}"));
+            fs::create_dir_all(account.join("p")).unwrap();
+            let at = self.dice.roll(self.accounts.len() as u64 + 1) as usize;
+            self.accounts.insert(at, account.clone());
+            account
+        }
+
+        /// A message is the same wherever it is copied to; one in five has no id.
+        fn line(&mut self) -> String {
+            let id = self.dice.roll(400);
+            let day = id % 45;
+            let id = if self.dice.roll(5) == 0 { 0 } else { id + 1 };
+            format!("{} {id:03} {:04}\n", day * 86_400 + 60, 1000 + day)
+        }
+
+        fn lines(&mut self) -> String {
+            (0..=self.dice.roll(4)).map(|_| self.line()).collect()
+        }
+
+        /// Last written to `days` ago, at a time no other log has.
+        fn stamp(&mut self, log: &Path, days: u64) {
+            let file = File::options().write(true).open(log).unwrap();
+            let ago = Duration::from_secs(days * 86_400 + 3_600);
+            let then = SystemTime::now() - ago + Duration::from_millis(self.next() * 20);
+            file.set_modified(then).unwrap();
+        }
+
+        fn some_log(&mut self) -> Option<PathBuf> {
+            let i = self.dice.roll(self.logs.len().max(1) as u64) as usize;
+            self.logs.get(i).cloned()
+        }
+
+        fn some_account(&mut self) -> PathBuf {
+            let i = self.dice.roll(self.accounts.len() as u64) as usize;
+            self.accounts[i].clone()
+        }
+
+        fn start_log(&mut self) -> Vec<PathBuf> {
+            let folder = format!("p{}", self.dice.roll(4));
+            let folder = self.some_account().join(folder);
+            let new = !folder.exists();
+            fs::create_dir_all(&folder).unwrap();
+            let log = folder.join(format!("{}.jsonl", self.next()));
+            let body = self.lines();
+            fs::write(&log, body).unwrap();
+            let days = [0, 0, 3, 20, 29, 45][self.dice.roll(6) as usize];
+            self.stamp(&log, days);
+            self.logs.push(log.clone());
+            let mut said = vec![log];
+            said.extend(new.then_some(folder));
+            said
+        }
+
+        fn moved(&mut self, from: &Path, to: &Path) {
+            for log in &mut self.logs {
+                if let Ok(rest) = log.strip_prefix(from) {
+                    let whole = rest.as_os_str().is_empty();
+                    *log = if whole { to.into() } else { to.join(rest) };
+                }
+            }
+        }
+
+        /// Let something happen, and say what the watcher would name. `told` is
+        /// whether it will get to.
+        fn happen(&mut self, told: bool) -> Vec<PathBuf> {
+            let what = self.dice.roll(20);
+            let Some(log) = self.some_log() else {
+                return self.start_log();
+            };
+            let settled = self.settled.contains(&log);
+            match what {
+                0..=5 if !settled => {
+                    let more = self.lines();
+                    let mut file = File::options().append(true).open(&log).unwrap();
+                    file.write_all(more.as_bytes()).unwrap();
+                    drop(file);
+                    self.stamp(&log, 0);
+                    vec![log]
+                }
+                // Cut short, or as long as before and different.
+                6..=9 if !settled => {
+                    let body = fs::read_to_string(&log).unwrap();
+                    let mut lines: Vec<_> = body.lines().map(|l| format!("{l}\n")).collect();
+                    if what < 8 {
+                        lines.pop();
+                    } else if let Some(line) = lines.last_mut() {
+                        let day = line.split(' ').next().unwrap().to_string();
+                        *line = format!("{day} 000 {}\n", 2000 + self.dice.roll(7000));
+                    }
+                    fs::write(&log, lines.concat()).unwrap();
+                    let days = self.dice.roll(2) * 6;
+                    self.stamp(&log, days);
+                    if !told {
+                        self.settled.insert(log.clone());
+                    }
+                    vec![log]
+                }
+                10 => {
+                    let to = log.with_file_name(format!("{}.jsonl", self.next()));
+                    fs::rename(&log, &to).unwrap();
+                    self.moved(&log, &to);
+                    vec![log, to]
+                }
+                11 => {
+                    fs::remove_file(&log).unwrap();
+                    self.logs.retain(|other| *other != log);
+                    vec![log]
+                }
+                // The folder it is in, to another account or just another name.
+                12 | 13 => {
+                    let from = log.parent().unwrap().to_path_buf();
+                    let to = self.some_account().join(format!("q{}", self.next()));
+                    fs::rename(&from, &to).unwrap();
+                    self.moved(&from, &to);
+                    vec![from, to]
+                }
+                14 => {
+                    let folder = log.parent().unwrap().to_path_buf();
+                    let (gone, left) = self.logs.drain(..).partition(|l| l.starts_with(&folder));
+                    self.logs = left;
+                    fs::remove_dir_all(&folder).unwrap();
+                    let mut said: Vec<_> = gone;
+                    said.push(folder);
+                    said
+                }
+                15 => {
+                    self.today += 1;
+                    Vec::new()
+                }
+                16 if self.accounts.len() < 3 => {
+                    self.open_account();
+                    self.start_log()
+                }
+                17 if self.accounts.len() > 1 => {
+                    let account = self.some_account();
+                    self.accounts.retain(|other| *other != account);
+                    self.logs.retain(|log| !log.starts_with(&account));
+                    Vec::new()
+                }
+                _ => self.start_log(),
+            }
+        }
+
+        fn calendar(&self) -> Calendar {
+            let first = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+            Calendar::ending(first + chrono::Duration::days(self.today), |day| {
+                (day - first).num_days() * 86_400
+            })
+        }
+
+        fn folders(&self) -> Vec<super::Folder> {
+            self.accounts.iter().cloned().zip(0..).collect()
+        }
+
+        /// What `index` makes of it all, after a pass of its own or, for the
+        /// way it used to be, after looking at every log and adding up afresh.
+        fn totals<L: Log>(&self, index: &mut Index<L>, as_before: bool) -> String {
+            let calendar = self.calendar();
+            let names: Vec<_> = (0..self.accounts.len()).map(|i| i.to_string()).collect();
+            let history = if as_before {
+                let files = self
+                    .folders()
+                    .iter()
+                    .flat_map(|(folder, root)| places::<L>(WalkDir::new(folder), *root))
+                    .filter_map(LogFile::stat)
+                    .collect();
+                index.scan(files, calendar.start());
+                value::add_up(Provider::Claude, index.records(), &names, &calendar)
+            } else {
+                index.update(&self.folders(), calendar.start(), false);
+                index.history(Provider::Claude, names, calendar)
+            };
+            serde_json::to_string(&history).unwrap()
+        }
+    }
+
+    /// The whole point: whatever happens to the logs, the numbers are those of
+    /// looking at every one of them every time. If the watcher lost something
+    /// without saying so, then as of the next full pass; otherwise always.
+    #[test]
+    fn quick_passes_come_to_the_same_as_looking_at_everything() {
+        let (mut quick, mut full, mut behind_for_a_while) = (0, 0, 0);
+        for seed in 0..8 {
+            let mut world = World::new(seed);
+            let mut index = Index::<Plain>::in_memory();
+            let mut before = Index::<Plain>::in_memory();
+            let heard = index.heard;
+            let mut behind = false;
+            for round in 0..60 {
+                for _ in 0..=world.dice.roll(2) {
+                    let luck = world.dice.roll(20);
+                    let told = luck > 1;
+                    let said = world.happen(told);
+                    match luck {
+                        // Lost, and it doesn't know.
+                        0 => behind = true,
+                        // Lost, and it says so.
+                        1 => heard.note(&Ok(Change::new(EventKind::Other).set_flag(Flag::Rescan))),
+                        _ => said.into_iter().for_each(|path| heard.look_at(path)),
+                    }
+                }
+                // Now and then a folder has no watch for a while.
+                for account in &world.accounts {
+                    if world.dice.roll(30) == 0 {
+                        heard.forget(account);
+                    } else if !heard.is_watched(account) && world.dice.roll(2) == 0 {
+                        heard.trust(account, true);
+                        heard.look_at(account.clone());
+                    }
+                }
+                if world.dice.roll(12) == 0 {
+                    wait_for_full(&mut index);
+                }
+                let last = index.full_at;
+                let ours = world.totals(&mut index, false);
+                if index.full_at != last || index.full_at.is_none() {
+                    world.settled.clear();
+                    behind = false;
+                    full += 1;
+                } else if !behind {
+                    quick += 1;
+                }
+                let expected = world.totals(&mut before, true);
+                if behind {
+                    behind_for_a_while += u32::from(ours != expected);
+                    continue;
+                }
+                assert_eq!(ours, expected, "seed {seed}, round {round}");
+                assert_eq!(index.records.len(), before.records.len());
+            }
+        }
+        // Not much of a test if it was always one or the other.
+        assert!(quick > 100, "{quick} quick passes");
+        assert!(full > 60, "{full} full ones");
+        assert!(behind_for_a_while > 0, "losing something never mattered");
+    }
+
+    /// And for the kind that is held open always, with nothing ever said.
+    #[test]
+    fn a_kind_that_is_held_open_is_never_behind() {
+        for seed in 100..104 {
+            let mut world = World::new(seed);
+            let mut index = Index::<Held>::in_memory();
+            let mut before = Index::<Held>::in_memory();
+            for round in 0..50 {
+                for _ in 0..=world.dice.roll(2) {
+                    world.happen(true);
+                }
+                let ours = world.totals(&mut index, false);
+                let expected = world.totals(&mut before, true);
+                assert_eq!(ours, expected, "seed {seed}, round {round}");
+            }
+        }
     }
 
     #[test]

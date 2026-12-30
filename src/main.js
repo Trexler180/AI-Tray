@@ -4,6 +4,7 @@
 
 import { morph } from "./morph.js";
 import { installTooltips } from "./tooltip.js";
+import { takeTurns } from "./turns.js";
 import { trackBurndown } from "./burndown.js";
 import {
   claudeScreen,
@@ -181,15 +182,11 @@ async function setWide(on) {
 // The spinner follows the request, then runs on to the end of its turn so it
 // never stops part way round. Matches `spin` in styles.css.
 const SPIN_MS = 700;
-let collecting = null; // the collection in flight, if there is one
 let spinTimer = 0;
 
-// `everything` is for when someone asks: every log gets looked at, where the rest
-// of the time that is only done every few minutes.
-function refresh(everything = false) {
-  collecting ||= collect(everything).finally(() => (collecting = null));
-  return collecting;
-}
+// `refresh(true)` is for when someone asks: every log gets looked at, where the
+// rest of the time that is only done every few minutes.
+const { ask: refresh, current: collecting } = takeTurns(collect);
 
 async function collect(everything) {
   const started = Date.now();
@@ -400,7 +397,7 @@ async function confirmUseReset(key) {
   // hadn't happened. A collection already running began before the claim, so it
   // doesn't count.
   render();
-  await collecting;
+  await collecting();
   await refresh();
   state.usingReset = null;
   render();
@@ -600,7 +597,7 @@ const PRESS = {
     el.disabled = true;
     el.textContent = "Rebuilding…";
     await invoke("clear_history_cache").catch(() => {});
-    await collecting;
+    await collecting();
     await refresh();
   },
   recordClear() {
@@ -793,7 +790,7 @@ listen("refresh-now", () => refresh(true));
 // background poll's. Its snapshot is already there to be had, so asking the
 // providers again would only be asking twice.
 listen("usage-updated", async () => {
-  if (collecting) return;
+  if (collecting()) return;
   const cached = await invoke("get_cached_usage").catch(() => null);
   if (!isNewer(cached)) return;
   state.data = cached;

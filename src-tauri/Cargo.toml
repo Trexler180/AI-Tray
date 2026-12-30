@@ -24,7 +24,7 @@ chrono = { version = "0.4", features = ["clock"] }
 dirs = "6"
 walkdir = "2"
 ureq = { version = "2", features = ["json"] }
-notify = "6"
+notify = "9"
 memchr = "2"
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
@@ -33,7 +33,7 @@ semver = "1"
 tauri-plugin-updater = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
 
 [profile.release]
 opt-level = "s"

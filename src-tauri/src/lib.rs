@@ -4,6 +4,7 @@ mod auth;
 mod claude;
 mod codex;
 mod forecast;
+mod heard;
 mod history;
 mod history_cache;
 mod http;
